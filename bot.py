@@ -1,3 +1,4 @@
+import base64
 import html
 import imaplib
 import json
@@ -97,30 +98,69 @@ def fetch_outlook_codes_graph(access_token: str):
         "Accept": "application/json",
     }
     endpoints = [
-        "https://graph.microsoft.com/v1.0/me/messages?$top=12&$orderby=receivedDateTime%20desc&$select=subject,bodyPreview,body",
-        "https://graph.microsoft.com/v1.0/me/mailFolders/JunkEmail/messages?$top=12&$orderby=receivedDateTime%20desc&$select=subject,bodyPreview,body",
-        "https://graph.microsoft.com/v1.0/me/mailFolders/Archive/messages?$top=8&$orderby=receivedDateTime%20desc&$select=subject,bodyPreview,body",
+        "https://graph.microsoft.com/v1.0/me/messages?$top=15&$select=subject,bodyPreview,body",
+        "https://graph.microsoft.com/v1.0/me/mailFolders/Inbox/messages?$top=15&$select=subject,bodyPreview,body",
+        "https://graph.microsoft.com/v1.0/me/mailFolders/JunkEmail/messages?$top=15&$select=subject,bodyPreview,body",
     ]
     for url in endpoints:
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                for msg in data.get("value", []):
+                msgs = data.get("value", [])
+                # শেষের/নতুন মেসেজগুলো আগে চেক করার জন্য রিভার্স করা হচ্ছে
+                for msg in reversed(msgs):
                     subj = msg.get("subject") or ""
                     preview = msg.get("bodyPreview") or ""
                     body_content = ((msg.get("body") or {}).get("content")) or ""
-                    msg_codes = extract_codes(f"{subj} {preview} {body_content}")
-                    for mc in msg_codes:
+                    for mc in extract_codes(f"{subj} {preview} {body_content}"):
                         if mc not in codes:
-                            codes.append(mc)
+                            codes.insert(0, mc)
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="ignore")
+            logger.warning(f"Graph HTTPError {e.code} on {url}: {err_body[:150]}")
+            continue
         except Exception as e:
-            logger.debug(f"Graph folder fetch skipped: {e}")
+            logger.warning(f"Graph error on {url}: {e}")
             continue
     return codes
 
 
-def check_outlook_oauth(refresh_token: str, client_id: str):
+def fetch_outlook_codes_xoauth2(email_addr: str, access_token: str):
+    codes = []
+    try:
+        auth_string = f"user={email_addr}\x01auth=Bearer {access_token}\x01\x01".encode("utf-8")
+        auth_b64 = base64.b64encode(auth_string).decode("ascii")
+        imap = imaplib.IMAP4_SSL("outlook.office365.com", 993, timeout=15)
+        imap.authenticate("XOAUTH2", lambda x: auth_b64)
+        for folder in ["INBOX", "Junk"]:
+            try:
+                status, _ = imap.select(folder)
+                if status != "OK":
+                    continue
+                st, data = imap.search(None, "ALL")
+                if st == "OK" and data and data[0]:
+                    msg_ids = data[0].split()[-10:]
+                    for mid in reversed(msg_ids):
+                        _, msg_data = imap.fetch(mid, "(RFC822)")
+                        for part in msg_data:
+                            if isinstance(part, tuple):
+                                raw_msg = part[1].decode("utf-8", errors="ignore")
+                                for mc in extract_codes(raw_msg):
+                                    if mc not in codes:
+                                        codes.append(mc)
+            except Exception:
+                continue
+        try:
+            imap.logout()
+        except Exception:
+            pass
+    except Exception as e:
+        logger.warning(f"XOAUTH2 fetch skipped: {e}")
+    return codes
+
+
+def check_outlook_oauth(email_addr: str, refresh_token: str, client_id: str):
     token_url = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
     payload = urllib.parse.urlencode({
         "client_id": client_id,
@@ -134,6 +174,8 @@ def check_outlook_oauth(refresh_token: str, client_id: str):
             access_token = body.get("access_token")
             if access_token:
                 codes = fetch_outlook_codes_graph(access_token)
+                if not codes:
+                    codes = fetch_outlook_codes_xoauth2(email_addr, access_token)
                 return True, "ACTIVE", codes
             return False, "অ্যাক্সেস টোকেন পাওয়া যায়নি", []
     except urllib.error.HTTPError as e:
@@ -160,7 +202,7 @@ def check_gmail_imap(email_addr: str, app_password: str):
                     continue
                 st, data = mail.search(None, "ALL")
                 if st == "OK" and data and data[0]:
-                    msg_ids = data[0].split()[-8:]
+                    msg_ids = data[0].split()[-10:]
                     for mid in reversed(msg_ids):
                         _, msg_data = mail.fetch(mid, "(BODY[TEXT])")
                         for part in msg_data:
@@ -187,11 +229,11 @@ def inspect_account_line(raw_line: str):
     email_addr = parts[0]
 
     if len(parts) == 3 and parts[1] and parts[2]:
-        ok, reason, codes = check_outlook_oauth(parts[1], parts[2])
+        ok, reason, codes = check_outlook_oauth(email_addr, parts[1], parts[2])
         return email_addr, ok, reason, codes
 
     if len(parts) >= 4 and parts[2] and parts[3]:
-        ok, reason, codes = check_outlook_oauth(parts[2], parts[3])
+        ok, reason, codes = check_outlook_oauth(email_addr, parts[2], parts[3])
         return email_addr, ok, reason, codes
 
     if email_addr.lower().endswith("@gmail.com") and len(parts) >= 2 and parts[1]:
@@ -241,7 +283,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "স্বাগতম! মেইল পাঠান (যেমন `email|refresh_token|client_id` অথবা `email|app_password`)।\n\n"
         "• কোড আসলে `Code: <কোড>` আকারে দেখাবে, না এলে `Code: ?` থাকবে।\n"
-        "• নতুন কোড দেখতে 🔄 Refresh চাপুন বা কার্ড মেসেজে **Reply** দিন—নতুন কোনো মেসেজ স্প্যাম হবে না, উপরের কার্ডেই আপডেট হবে।\n\n"
+        "• নতুন কোড দেখতে 🔄 Refresh চাপুন বা কার্ড মেসেজে **Reply** দিন—উপরের কার্ডেই আপডেট হবে।\n\n"
         "কমান্ডসমূহ:\n"
         "• /saved — সেভ করা মেইল দেখুন\n"
         "• /code <নম্বর বা ইউজারনেম> — সেভ করা মেইল থেকে কোড আনুন\n"
@@ -477,7 +519,6 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         rec_id = data.replace("rem_", "", 1)
         rec = temp_records.pop(rec_id, None)
         email_label = rec["email"] if rec else "এই মেইলটি"
-        # সেভ করা লিস্টে থাকলে সেখান থেকেও রিমুভ করার অপশন/সুবিধা
         saved_data = load_json(SAVED_FILE, {"mails": []})
         before_len = len(saved_data.get("mails", []))
         saved_data["mails"] = [m for m in saved_data.get("mails", []) if m.get("email") != email_label]
@@ -503,7 +544,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text:
         return
 
-    # কার্ড মেসেজে Reply দিলে নতুন মেসেজ না বানিয়ে ওই কার্ডেই আপডেট করবে
     if update.message.reply_to_message:
         replied_msg = update.message.reply_to_message
         rec_id = message_to_rec_id.get(replied_msg.message_id)
