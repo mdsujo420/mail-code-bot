@@ -1,5 +1,6 @@
 import imaplib
 import json
+import logging
 import os
 import re
 import urllib.parse
@@ -15,17 +16,22 @@ from telegram.ext import (
     filters,
 )
 
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger("mail_bot")
+
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "0") or "0")
+ADMIN_ID_RAW = os.environ.get("ADMIN_ID", "0").strip()
+ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW.isdigit() else 0
 
 DATA_DIR = Path("data")
 USERS_FILE = DATA_DIR / "access_users.json"
 SAVED_FILE = DATA_DIR / "saved_mails.json"
 PENDING_FILE = DATA_DIR / "pending_items.json"
 
-# ইউজার যখন Save বাটনে চাপবে, তখন তার ইউজারনেম ইনপুটের জন্য সাময়িক স্টেট
 awaiting_username = {}
-# সাম্প্রতিক আইটেমগুলোর রেফারেন্স (callback_data ছোট রাখার জন্য)
 temp_records = {}
 
 
@@ -43,17 +49,21 @@ def load_json(path: Path, default):
     ensure_files()
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except Exception as e:
+        logger.warning(f"Failed to read {path}: {e}")
         return default
 
 
 def save_json(path: Path, data):
     ensure_files()
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    content = json.dumps(data, indent=2, ensure_ascii=False)
+    tmp_path.write_text(content, encoding="utf-8")
+    tmp_path.replace(path)
 
 
 def is_authorized(user_id: int) -> bool:
-    if user_id == ADMIN_ID and ADMIN_ID != 0:
+    if ADMIN_ID != 0 and user_id == ADMIN_ID:
         return True
     users_data = load_json(USERS_FILE, {"allowed_users": []})
     return user_id in users_data.get("allowed_users", [])
@@ -73,7 +83,7 @@ def check_outlook_oauth(refresh_token: str, client_id: str):
     }).encode("utf-8")
     req = urllib.request.Request(token_url, data=payload, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             body = json.loads(resp.read().decode("utf-8"))
             if "access_token" in body:
                 return True, "ACTIVE", []
@@ -90,7 +100,7 @@ def check_outlook_oauth(refresh_token: str, client_id: str):
 
 def check_gmail_imap(email_addr: str, app_password: str):
     try:
-        mail = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=20)
+        mail = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=15)
         mail.login(email_addr, app_password)
         mail.select("INBOX")
         status, data = mail.search(None, "ALL")
@@ -103,7 +113,10 @@ def check_gmail_imap(email_addr: str, app_password: str):
                     if isinstance(part, tuple):
                         text = part[1].decode("utf-8", errors="ignore")
                         codes.extend(extract_codes(text))
-        mail.logout()
+        try:
+            mail.logout()
+        except Exception:
+            pass
         return True, "ACTIVE", list(dict.fromkeys(codes))
     except imaplib.IMAP4.error as e:
         return False, f"লগইন ব্যর্থ ({str(e)[:90]})", []
@@ -115,12 +128,10 @@ def inspect_account_line(raw_line: str):
     parts = [p.strip() for p in raw_line.split("|")]
     email_addr = parts[0]
 
-    # Hotmail/Outlook ফরম্যাট: email|password|refresh_token|client_id
     if len(parts) >= 4 and parts[2] and parts[3]:
         ok, reason, codes = check_outlook_oauth(parts[2], parts[3])
         return email_addr, ok, reason, codes
 
-    # Gmail ফরম্যাট: email|app_password
     if email_addr.lower().endswith("@gmail.com") and len(parts) >= 2 and parts[1]:
         ok, reason, codes = check_gmail_imap(email_addr, parts[1])
         return email_addr, ok, reason, codes
@@ -130,8 +141,12 @@ def inspect_account_line(raw_line: str):
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
+    logger.info(f"/start received from user_id={uid}, ADMIN_ID={ADMIN_ID}")
     if not is_authorized(uid):
-        await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
+        await update.message.reply_text(
+            f"আপনার এই বট ব্যবহারের অনুমতি নেই। (আপনার ID: `{uid}`)",
+            parse_mode="Markdown",
+        )
         return
     await update.message.reply_text(
         "স্বাগতম! মেইল পাঠান (যেমন `email|app_password` বা `email|pass|refresh_token|client_id`)।\n\n"
@@ -140,7 +155,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /check — সেভ করা মেইলগুলো সচল আছে কি না চেক করুন\n"
         "• /add <ids> — (Admin) অ্যাক্সেস দিন\n"
         "• /remove <ids> — (Admin) অ্যাক্সেস রিমুভ করুন\n"
-        "• /users — (Admin) অ্যাক্সেস লিস্ট দেখুন"
+        "• /users — (Admin) অ্যাক্সেস লিস্ট দেখুন",
+        parse_mode="Markdown",
     )
 
 
@@ -280,7 +296,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text:
         return
 
-    # ইউজার যদি Save বাটনে ক্লিক করার পর ইউজারনেম সেট করতে চায়
     if uid in awaiting_username:
         rec = awaiting_username.pop(uid)
         username_label = text.replace("\n", " ").strip()
@@ -299,7 +314,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # নতুন মেইল/অ্যাকাউন্ট চেক
     email_addr, ok, reason, codes = inspect_account_line(text)
 
     pending_data = load_json(PENDING_FILE, {"last_checked": []})
@@ -341,6 +355,9 @@ def main():
     ensure_files()
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN সেট করা নেই।")
+    if ADMIN_ID == 0:
+        logger.warning("ADMIN_ID is 0 or not a valid integer! Check Secrets.ADMIN_ID")
+    logger.info("Starting Telegram bot polling...")
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("add", cmd_add))
@@ -350,7 +367,7 @@ def main():
     app.add_handler(CommandHandler("check", cmd_check))
     app.add_handler(CallbackQueryHandler(handle_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=False)
 
 
 if __name__ == "__main__":
