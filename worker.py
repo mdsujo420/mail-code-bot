@@ -3,13 +3,12 @@ import os
 import time
 import urllib.parse
 import urllib.request
-from pathlib import Path
 from bot import inspect_account_line, load_json, save_json, PENDING_FILE, SAVED_FILE, USERS_FILE
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_ID = os.environ.get("ADMIN_ID", "").strip()
-DURATION_MINUTES = int(os.environ.get("DURATION_MINUTES", "120") or "120")
-CHECK_INTERVAL_SECONDS = int(os.environ.get("CHECK_INTERVAL_SECONDS", "300") or "300")
+DURATION_MINUTES = max(1, int(os.environ.get("DURATION_MINUTES", "120") or "120"))
+CHECK_INTERVAL_SECONDS = max(10, int(os.environ.get("CHECK_INTERVAL_SECONDS", "300") or "300"))
 
 
 def send_tg(chat_id: str, text: str):
@@ -71,16 +70,36 @@ def run_cycle():
         save_json(PENDING_FILE, pending_data)
 
 
+def sleep_until_next_check(seconds: int, end_time: float):
+    slept = 0
+    while slept < seconds:
+        if time.time() >= end_time:
+            break
+        time.sleep(1)
+        slept += 1
+
+
 def main():
     start_time = time.time()
-    end_time = start_time + max(1, DURATION_MINUTES) * 60
+    end_time = start_time + DURATION_MINUTES * 60
+    print(f"Worker started for {DURATION_MINUTES} minute(s), interval={CHECK_INTERVAL_SECONDS}s", flush=True)
 
-    while True:
-        run_cycle()
-        remaining = end_time - time.time()
-        if remaining <= 0:
+    cycle_num = 0
+    while time.time() < end_time:
+        cycle_num += 1
+        print(f"Cycle #{cycle_num} running...", flush=True)
+        try:
+            run_cycle()
+        except Exception as e:
+            print(f"Cycle #{cycle_num} error: {e}", flush=True)
+
+        if time.time() >= end_time:
             break
-        time.sleep(min(CHECK_INTERVAL_SECONDS, remaining))
+
+        remaining = end_time - time.time()
+        sleep_until_next_check(min(CHECK_INTERVAL_SECONDS, int(remaining)), end_time)
+
+    print("Worker finished cleanly.", flush=True)
 
 
 if __name__ == "__main__":
