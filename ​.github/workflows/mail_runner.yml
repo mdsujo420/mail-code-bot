@@ -1,15 +1,15 @@
-name: Mail Guard & Code Runner
+name: Mail Guard and Code Runner
 
 on:
   workflow_dispatch:
     inputs:
       minutes:
-        description: "কত মিনিট চালাবেন (যেমন: 120)"
+        description: Run duration in minutes
         required: true
         default: "120"
         type: string
       interval_seconds:
-        description: "কত সেকেন্ড পরপর চেক করবে"
+        description: Check interval in seconds
         required: false
         default: "300"
         type: string
@@ -36,7 +36,7 @@ jobs:
           pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run worker for selected minutes
+      - name: Run worker
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           ADMIN_ID: ${{ secrets.ADMIN_ID }}
@@ -44,7 +44,7 @@ jobs:
           CHECK_INTERVAL_SECONDS: ${{ inputs.interval_seconds }}
         run: python worker.py
 
-      - name: Commit updated data files
+      - name: Commit updated data
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
