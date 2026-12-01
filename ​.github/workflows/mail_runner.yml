@@ -40,8 +40,8 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           ADMIN_ID: ${{ secrets.ADMIN_ID }}
-          DURATION_MINUTES: ${{ inputs.minutes || '120' }}
-          CHECK_INTERVAL_SECONDS: ${{ inputs.interval_seconds || '300' }}
+          DURATION_MINUTES: ${{ inputs.minutes }}
+          CHECK_INTERVAL_SECONDS: ${{ inputs.interval_seconds }}
         run: python worker.py
 
       - name: Commit updated data files
