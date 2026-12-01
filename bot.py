@@ -1,13 +1,3 @@
-import imaplib
-import json
-import logging
-import os
-import re
-import urllib.parse
-import urllib.request
-from pathlib import Path
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.ext import (
 import html
 import imaplib
 import json
@@ -178,17 +168,14 @@ def inspect_account_line(raw_line: str):
     parts = [p.strip() for p in raw_line.split("|")]
     email_addr = parts[0]
 
-    # ফরম্যাট ১: email|refresh_token|client_id (৩ অংশ)
     if len(parts) == 3 and parts[1] and parts[2]:
         ok, reason, codes = check_outlook_oauth(parts[1], parts[2])
         return email_addr, ok, reason, codes
 
-    # ফরম্যাট ২: email|password|refresh_token|client_id (৪ অংশ বা তার বেশি)
     if len(parts) >= 4 and parts[2] and parts[3]:
         ok, reason, codes = check_outlook_oauth(parts[2], parts[3])
         return email_addr, ok, reason, codes
 
-    # ফরম্যাট ৩: gmail|app_password
     if email_addr.lower().endswith("@gmail.com") and len(parts) >= 2 and parts[1]:
         ok, reason, codes = check_gmail_imap(email_addr, parts[1])
         return email_addr, ok, reason, codes
