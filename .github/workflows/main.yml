@@ -43,9 +43,13 @@ jobs:
           DURATION_MINUTES: ${{ inputs.minutes }}
           CHECK_INTERVAL_SECONDS: ${{ inputs.interval_seconds }}
         run: |
-          python bot.py &
+          python -u bot.py > bot.log 2>&1 &
           BOT_PID=$!
-          python worker.py
+          sleep 3
+          echo "--- BOT LOG START ---"
+          cat bot.log || true
+          echo "--- BOT LOG END ---"
+          python -u worker.py
           kill $BOT_PID || true
 
       - name: Commit updated data
