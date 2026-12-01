@@ -8,16 +8,6 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-import html
-import imaplib
-import json
-import logging
-import os
-import re
-import urllib.parse
-import urllib.request
-from pathlib import Path
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -107,15 +97,15 @@ def fetch_outlook_codes_graph(access_token: str):
         "Accept": "application/json",
     }
     endpoints = [
-        "https://graph.microsoft.com/v1.0/me/messages?$top=10&$orderby=receivedDateTime%20desc&$select=subject,bodyPreview,body,from",
-        "https://graph.microsoft.com/v1.0/me/mailFolders/JunkEmail/messages?$top=10&$orderby=receivedDateTime%20desc&$select=subject,bodyPreview,body,from",
+        "https://graph.microsoft.com/v1.0/me/messages?$top=12&$orderby=receivedDateTime%20desc&$select=subject,bodyPreview,body",
+        "https://graph.microsoft.com/v1.0/me/mailFolders/JunkEmail/messages?$top=12&$orderby=receivedDateTime%20desc&$select=subject,bodyPreview,body",
+        "https://graph.microsoft.com/v1.0/me/mailFolders/Archive/messages?$top=8&$orderby=receivedDateTime%20desc&$select=subject,bodyPreview,body",
     ]
     for url in endpoints:
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                # সাম্প্রতিক মেসেজের কোডগুলো ক্রমানুসারে সংগ্রহ করা হচ্ছে (যেকোনো উৎস থেকেই আসুক)
                 for msg in data.get("value", []):
                     subj = msg.get("subject") or ""
                     preview = msg.get("bodyPreview") or ""
@@ -162,19 +152,25 @@ def check_gmail_imap(email_addr: str, app_password: str):
     try:
         mail = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=15)
         mail.login(email_addr, app_password)
-        mail.select("INBOX")
-        status, data = mail.search(None, "ALL")
         codes = []
-        if status == "OK" and data and data[0]:
-            msg_ids = data[0].split()[-8:]
-            for mid in reversed(msg_ids):
-                _, msg_data = mail.fetch(mid, "(BODY[TEXT])")
-                for part in msg_data:
-                    if isinstance(part, tuple):
-                        text = part[1].decode("utf-8", errors="ignore")
-                        for c in extract_codes(text):
-                            if c not in codes:
-                                codes.append(c)
+        for folder in ["INBOX", '"[Gmail]/Spam"', '"[Gmail]/All Mail"']:
+            try:
+                status, _ = mail.select(folder)
+                if status != "OK":
+                    continue
+                st, data = mail.search(None, "ALL")
+                if st == "OK" and data and data[0]:
+                    msg_ids = data[0].split()[-8:]
+                    for mid in reversed(msg_ids):
+                        _, msg_data = mail.fetch(mid, "(BODY[TEXT])")
+                        for part in msg_data:
+                            if isinstance(part, tuple):
+                                text = part[1].decode("utf-8", errors="ignore")
+                                for c in extract_codes(text):
+                                    if c not in codes:
+                                        codes.append(c)
+            except Exception:
+                continue
         try:
             mail.logout()
         except Exception:
@@ -244,10 +240,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         "স্বাগতম! মেইল পাঠান (যেমন `email|refresh_token|client_id` অথবা `email|app_password`)।\n\n"
-        "• যেকোনো নতুন কোড এলে `Code: <কোড>` আকারে দেখাবে, না এলে `Code: ?` থাকবে।\n"
-        "• নতুন/আপডেট কোড দেখতে 🔄 Refresh চাপুন বা বটের মেসেজে **Reply** দিন।\n\n"
+        "• কোড আসলে `Code: <কোড>` আকারে দেখাবে, না এলে `Code: ?` থাকবে।\n"
+        "• নতুন কোড দেখতে 🔄 Refresh চাপুন বা কার্ড মেসেজে **Reply** দিন—নতুন কোনো মেসেজ স্প্যাম হবে না, উপরের কার্ডেই আপডেট হবে।\n\n"
         "কমান্ডসমূহ:\n"
-        "• /saved — সেভ করা মেইল ও ইউজারনেম দেখুন\n"
+        "• /saved — সেভ করা মেইল দেখুন\n"
+        "• /code <নম্বর বা ইউজারনেম> — সেভ করা মেইল থেকে কোড আনুন\n"
+        "• /del <নম্বর> — সেভ করা মেইল রিমুভ/ডিলিট করুন\n"
         "• /check — সেভ করা মেইলগুলো সচল আছে কি না চেক করুন\n"
         "• /add <ids> — (Admin) অ্যাক্সেস দিন\n"
         "• /remove <ids> — (Admin) অ্যাক্সেস রিমুভ করুন\n"
@@ -322,7 +320,76 @@ async def cmd_saved(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = ["📌 সেভ করা মেইলসমূহ:\n"]
     for idx, item in enumerate(mails, start=1):
         lines.append(f"#{idx} | ইউজারনেম: `{item.get('username')}` | মেইল: `{item.get('email')}`")
+    lines.append("\n• কোড দেখতে: `/code <নম্বর বা ইউজারনেম>`\n• রিমুভ করতে: `/del <নম্বর>`")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+async def cmd_del(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update.effective_user.id):
+        await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
+        return
+    if not context.args:
+        await update.message.reply_text("ব্যবহার: /del <সিরিয়াল নম্বর> (যেমন `/del 1`)", parse_mode="Markdown")
+        return
+
+    saved_data = load_json(SAVED_FILE, {"mails": []})
+    mails = saved_data.get("mails", [])
+    arg = context.args[0].replace("#", "").strip()
+    if not arg.isdigit():
+        await update.message.reply_text("সঠিক সিরিয়াল নম্বর দিন (যেমন `/del 1`)", parse_mode="Markdown")
+        return
+
+    idx = int(arg)
+    if idx < 1 or idx > len(mails):
+        await update.message.reply_text(f"#{idx} নম্বরে কোনো সেভ করা মেইল নেই।")
+        return
+
+    removed_item = mails.pop(idx - 1)
+    save_json(SAVED_FILE, saved_data)
+    await update.message.reply_text(
+        f"🗑️ রিমুভ করা হয়েছে: `#{idx}` | `{removed_item.get('username')}` (`{removed_item.get('email')}`)\n"
+        f"এখন চাইলে এই মেইলটি আবার পাঠিয়ে নতুন করে কোড নিতে বা সেভ করতে পারেন।",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update.effective_user.id):
+        await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
+        return
+    if not context.args:
+        await update.message.reply_text("ব্যবহার: `/code <নম্বর বা ইউজারনেম>` (যেমন `/code 1`)", parse_mode="Markdown")
+        return
+
+    saved_data = load_json(SAVED_FILE, {"mails": []})
+    mails = saved_data.get("mails", [])
+    query_str = " ".join(context.args).replace("#", "").strip()
+
+    target = None
+    if query_str.isdigit():
+        pos = int(query_str)
+        if 1 <= pos <= len(mails):
+            target = mails[pos - 1]
+    else:
+        for item in mails:
+            if str(item.get("username", "")).lower() == query_str.lower() or str(item.get("email", "")).lower() == query_str.lower():
+                target = item
+                break
+
+    if not target:
+        await update.message.reply_text("সেভ করা মেইলের মধ্যে এটি পাওয়া যায়নি। `/saved` দিয়ে লিস্ট দেখুন।", parse_mode="Markdown")
+        return
+
+    email_addr, ok, reason, codes = inspect_account_line(target.get("raw", ""))
+    if not ok:
+        await update.message.reply_text(f"❌ `{email_addr}` — {reason}\nCode: ?", parse_mode="Markdown")
+        return
+
+    latest = codes[:1] if codes else []
+    await update.message.reply_text(
+        f"📧 `{email_addr}` (`{target.get('username')}`)\n{format_code_line(latest)}",
+        parse_mode="Markdown",
+    )
 
 
 async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -354,47 +421,35 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(msg.strip(), parse_mode="Markdown")
 
 
-async def refresh_record_and_respond(rec_id: str, chat_id: int, context: ContextTypes.DEFAULT_TYPE, edit_msg=None):
+async def refresh_record_in_place(rec_id: str, context: ContextTypes.DEFAULT_TYPE, target_msg):
     rec = temp_records.get(rec_id)
     if not rec:
-        msg_text = "Code: ?"
-        if edit_msg:
-            await edit_msg.edit_text(msg_text, parse_mode="Markdown")
-        else:
-            await context.bot.send_message(chat_id=chat_id, text=msg_text, parse_mode="Markdown")
+        try:
+            await target_msg.edit_text("Code: ?", parse_mode="Markdown")
+        except Exception:
+            pass
         return
 
     email_addr, ok, reason, codes = inspect_account_line(rec["raw"])
     if not ok:
-        err_text = f"❌ `{email_addr}` — {reason}\nCode: ?"
-        if edit_msg:
-            await edit_msg.edit_text(err_text, parse_mode="Markdown")
-        else:
-            await context.bot.send_message(chat_id=chat_id, text=err_text, parse_mode="Markdown")
+        try:
+            await target_msg.edit_text(f"❌ `{email_addr}` — {reason}\nCode: ?", parse_mode="Markdown")
+        except Exception:
+            pass
         return
 
     prev_codes = rec.get("codes", [])
     new_codes = [c for c in codes if c not in prev_codes]
     rec["codes"] = codes
 
-    # সর্বশেষ আপডেট হওয়া কোডকে প্রাধান্য দিয়ে দেখানো হচ্ছে
-    display_codes = new_codes if new_codes else (codes[:1] if codes else [])
-
+    display_codes = new_codes[:1] if new_codes else (codes[:1] if codes else [])
     card_text = format_mail_card(email_addr, display_codes)
     keyboard = build_mail_keyboard(rec_id)
 
-    if edit_msg:
-        try:
-            await edit_msg.edit_text(card_text, reply_markup=keyboard, parse_mode="Markdown")
-        except Exception:
-            pass
-
-    sent_msg = await context.bot.send_message(
-        chat_id=chat_id,
-        text=f"`{email_addr}`\n{format_code_line(display_codes)}",
-        parse_mode="Markdown",
-    )
-    message_to_rec_id[sent_msg.message_id] = rec_id
+    try:
+        await target_msg.edit_text(card_text, reply_markup=keyboard, parse_mode="Markdown")
+    except Exception:
+        pass
 
 
 async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -422,11 +477,20 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         rec_id = data.replace("rem_", "", 1)
         rec = temp_records.pop(rec_id, None)
         email_label = rec["email"] if rec else "এই মেইলটি"
-        await query.edit_message_text(f"🗑️ `{email_label}` রিমুভ করা হয়েছে।", parse_mode="Markdown")
+        # সেভ করা লিস্টে থাকলে সেখান থেকেও রিমুভ করার অপশন/সুবিধা
+        saved_data = load_json(SAVED_FILE, {"mails": []})
+        before_len = len(saved_data.get("mails", []))
+        saved_data["mails"] = [m for m in saved_data.get("mails", []) if m.get("email") != email_label]
+        if len(saved_data["mails"]) < before_len:
+            save_json(SAVED_FILE, saved_data)
+        await query.edit_message_text(
+            f"🗑️ `{email_label}` রিমুভ করা হয়েছে। চাইলে এখনই আবার মেইল পাঠিয়ে কোড নিতে পারেন।",
+            parse_mode="Markdown",
+        )
 
     elif data.startswith("ref_"):
         rec_id = data.replace("ref_", "", 1)
-        await refresh_record_and_respond(rec_id, query.message.chat_id, context, edit_msg=query.message)
+        await refresh_record_in_place(rec_id, context, query.message)
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -439,11 +503,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text:
         return
 
+    # কার্ড মেসেজে Reply দিলে নতুন মেসেজ না বানিয়ে ওই কার্ডেই আপডেট করবে
     if update.message.reply_to_message:
-        replied_id = update.message.reply_to_message.message_id
-        rec_id = message_to_rec_id.get(replied_id)
+        replied_msg = update.message.reply_to_message
+        rec_id = message_to_rec_id.get(replied_msg.message_id)
         if rec_id and rec_id in temp_records:
-            await refresh_record_and_respond(rec_id, update.message.chat_id, context)
+            await refresh_record_in_place(rec_id, context, replied_msg)
             return
 
     if uid in awaiting_username:
@@ -497,12 +562,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     message_to_rec_id[card_msg.message_id] = rec_id
 
-    code_msg = await update.message.reply_text(
-        f"`{email_addr}`\n{format_code_line(latest_code_list)}",
-        parse_mode="Markdown",
-    )
-    message_to_rec_id[code_msg.message_id] = rec_id
-
 
 def main():
     ensure_files()
@@ -517,6 +576,8 @@ def main():
     app.add_handler(CommandHandler("remove", cmd_remove))
     app.add_handler(CommandHandler("users", cmd_users))
     app.add_handler(CommandHandler("saved", cmd_saved))
+    app.add_handler(CommandHandler("del", cmd_del))
+    app.add_handler(CommandHandler("code", cmd_code))
     app.add_handler(CommandHandler("check", cmd_check))
     app.add_handler(CallbackQueryHandler(handle_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
