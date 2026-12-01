@@ -8,6 +8,17 @@ import urllib.request
 from pathlib import Path
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
+import html
+import imaplib
+import json
+import logging
+import os
+import re
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
@@ -70,9 +81,15 @@ def is_authorized(user_id: int) -> bool:
     return user_id in users_data.get("allowed_users", [])
 
 
+def clean_text(raw_html_or_text: str) -> str:
+    txt = html.unescape(raw_html_or_text or "")
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
 def extract_codes(text: str):
-    raw_codes = re.findall(r"\b\d{4,8}\b", text or "")
-    # সাধারণ বছর বা অপ্রয়োজনীয় সংখ্যা বাদ দেওয়ার চেষ্টা (যদি বেশি কোড থাকে)
+    cleaned = clean_text(text)
+    raw_codes = re.findall(r"\b\d{4,8}\b", cleaned)
     filtered = [c for c in raw_codes if not (len(c) == 4 and c.startswith(("19", "20")))]
     return list(dict.fromkeys(filtered or raw_codes))
 
@@ -83,8 +100,11 @@ def fetch_outlook_codes_graph(access_token: str):
         "Authorization": f"Bearer {access_token}",
         "Accept": "application/json",
     }
-    for folder_path in ["me/messages?$top=5&$select=subject,bodyPreview,from", "me/mailFolders/JunkEmail/messages?$top=3&$select=subject,bodyPreview"]:
-        url = f"https://graph.microsoft.com/v1.0/{folder_path}"
+    endpoints = [
+        "https://graph.microsoft.com/v1.0/me/messages?$top=5&$select=subject,bodyPreview,body",
+        "https://graph.microsoft.com/v1.0/me/mailFolders/JunkEmail/messages?$top=5&$select=subject,bodyPreview,body",
+    ]
+    for url in endpoints:
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
@@ -92,8 +112,10 @@ def fetch_outlook_codes_graph(access_token: str):
                 for msg in data.get("value", []):
                     subj = msg.get("subject") or ""
                     preview = msg.get("bodyPreview") or ""
-                    codes.extend(extract_codes(f"{subj} {preview}"))
-        except Exception:
+                    body_content = ((msg.get("body") or {}).get("content")) or ""
+                    codes.extend(extract_codes(f"{subj} {preview} {body_content}"))
+        except Exception as e:
+            logger.debug(f"Graph folder fetch skipped: {e}")
             continue
     return list(dict.fromkeys(codes))
 
@@ -104,7 +126,6 @@ def check_outlook_oauth(refresh_token: str, client_id: str):
         "client_id": client_id,
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
-        "scope": "https://graph.microsoft.com/Mail.Read offline_access",
     }).encode("utf-8")
     req = urllib.request.Request(token_url, data=payload, method="POST")
     try:
@@ -114,15 +135,17 @@ def check_outlook_oauth(refresh_token: str, client_id: str):
             if access_token:
                 codes = fetch_outlook_codes_graph(access_token)
                 return True, "ACTIVE", codes
-            return False, "টোকেন পাওয়া যায়নি", []
+            return False, "অ্যাক্সেস টোকেন পাওয়া যায়নি", []
     except urllib.error.HTTPError as e:
         err_text = e.read().decode("utf-8", errors="ignore")
-        dead_markers = ["invalid_grant", "interaction_required", "AADSTS", "expired", "revoked"]
+        logger.warning(f"Outlook OAuth HTTPError: {err_text[:200]}")
+        dead_markers = ["invalid_grant", "interaction_required", "expired", "revoked"]
         if any(m.lower() in err_text.lower() for m in dead_markers):
             return False, "OAuth রিফ্রেশ টোকেন নষ্ট বা মেয়াদোত্তীর্ণ", []
-        return False, f"OAuth এরর: {err_text[:100]}", []
+        return False, f"OAuth এরর: {err_text[:120]}", []
     except Exception as e:
-        return False, f"কানেকশন এরর: {str(e)[:100]}", []
+        logger.warning(f"Outlook OAuth Exception: {e}")
+        return False, f"কানেকশন এরর: {str(e)[:120]}", []
 
 
 def check_gmail_imap(email_addr: str, app_password: str):
@@ -155,10 +178,17 @@ def inspect_account_line(raw_line: str):
     parts = [p.strip() for p in raw_line.split("|")]
     email_addr = parts[0]
 
+    # ফরম্যাট ১: email|refresh_token|client_id (৩ অংশ)
+    if len(parts) == 3 and parts[1] and parts[2]:
+        ok, reason, codes = check_outlook_oauth(parts[1], parts[2])
+        return email_addr, ok, reason, codes
+
+    # ফরম্যাট ২: email|password|refresh_token|client_id (৪ অংশ বা তার বেশি)
     if len(parts) >= 4 and parts[2] and parts[3]:
         ok, reason, codes = check_outlook_oauth(parts[2], parts[3])
         return email_addr, ok, reason, codes
 
+    # ফরম্যাট ৩: gmail|app_password
     if email_addr.lower().endswith("@gmail.com") and len(parts) >= 2 and parts[1]:
         ok, reason, codes = check_gmail_imap(email_addr, parts[1])
         return email_addr, ok, reason, codes
@@ -201,7 +231,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
     await update.message.reply_text(
-        "স্বাগতম! মেইল পাঠান (যেমন `email|app_password` বা `email|pass|refresh_token|client_id`)।\n\n"
+        "স্বাগতম! মেইল পাঠান (যেমন `email|refresh_token|client_id` অথবা `email|app_password`)।\n\n"
         "• কোড আসলে সাথে সাথে দেখানো হবে এবং আপনি কপি করতে পারবেন।\n"
         "• বটের মেসেজে **Reply** দিলেও অটোমেটিক কোড চেক করে পাঠাবে।\n\n"
         "কমান্ডসমূহ:\n"
@@ -400,7 +430,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text:
         return
 
-    # ইউজার যদি বটের কোনো মেসেজে Reply দেয়, অটোমেটিক কোড চেক করে পাঠাবে
     if update.message.reply_to_message:
         replied_id = update.message.reply_to_message.message_id
         rec_id = message_to_rec_id.get(replied_id)
