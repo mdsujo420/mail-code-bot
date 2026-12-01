@@ -1,0 +1,53 @@
+name: Mail Guard and Code Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Run duration in minutes
+        required: true
+        default: "120"
+        type: string
+      interval_seconds:
+        description: Check interval in seconds
+        required: false
+        default: "300"
+        type: string
+  schedule:
+    - cron: "*/30 * * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  run-mail-worker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run worker
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_ID: ${{ secrets.ADMIN_ID }}
+          DURATION_MINUTES: ${{ inputs.minutes }}
+          CHECK_INTERVAL_SECONDS: ${{ inputs.interval_seconds }}
+        run: python worker.py
+
+      - name: Commit updated data
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add data/
+          git diff --staged --quiet || git commit -m "Sync saved mails and dead alerts"
+          git push
