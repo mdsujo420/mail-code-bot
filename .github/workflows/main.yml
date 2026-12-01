@@ -36,13 +36,17 @@ jobs:
           pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run worker
+      - name: Run Bot and Worker together
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           ADMIN_ID: ${{ secrets.ADMIN_ID }}
           DURATION_MINUTES: ${{ inputs.minutes }}
           CHECK_INTERVAL_SECONDS: ${{ inputs.interval_seconds }}
-        run: python worker.py
+        run: |
+          python bot.py &
+          BOT_PID=$!
+          python worker.py
+          kill $BOT_PID || true
 
       - name: Commit updated data
         run: |
