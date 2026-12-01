@@ -309,15 +309,18 @@ def check_outlook_oauth(email_addr: str, refresh_token: str, client_id: str):
 
 
 def build_google_auth_url() -> str:
-    params = {
-        "client_id": GOOGLE_CLIENT_ID,
-        "redirect_uri": GOOGLE_REDIRECT_URI,
-        "response_type": "code",
-        "scope": "https://www.googleapis.com/auth/gmail.readonly",
-        "access_type": "offline",
-        "prompt": "consent",
-    }
-    return "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(params)
+    cid = urllib.parse.quote(GOOGLE_CLIENT_ID, safe="")
+    ruri = urllib.parse.quote(GOOGLE_REDIRECT_URI, safe="")
+    scope = urllib.parse.quote("https://www.googleapis.com/auth/gmail.readonly", safe="")
+    return (
+        f"https://accounts.google.com/o/oauth2/v2/auth"
+        f"?client_id={cid}"
+        f"&redirect_uri={ruri}"
+        f"&response_type=code"
+        f"&scope={scope}"
+        f"&access_type=offline"
+        f"&prompt=consent"
+    )
 
 
 def extract_google_code(raw_input: str) -> str:
@@ -932,17 +935,17 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "gmail_auth_link":
         if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
             await query.message.reply_text(
-                "⚠️ Gmail OAuth লিংক তৈরি করতে `GOOGLE_CLIENT_ID` এবং `GOOGLE_CLIENT_SECRET` সেট করা থাকতে হবে।"
+                "⚠️ Gmail OAuth লিংক তৈরি করতে GOOGLE_CLIENT_ID এবং GOOGLE_CLIENT_SECRET সেট করা থাকতে হবে।"
             )
             return
         awaiting_gmail_auth.add(uid)
         auth_url = build_google_auth_url()
         await query.message.reply_text(
-            "🔗 **Google লগইন লিংক**\n\n"
+            "🔗 Google লগইন লিংক\n\n"
             f"১. এই লিংকে গিয়ে Gmail-এ লগইন করে অনুমতি দিন:\n{auth_url}\n\n"
-            "২. অনুমতি দেওয়ার পর ব্রাউজারের রিডাইরেক্ট লিংক বা `code=...` অংশটি কপি করে এই চ্যাটে পাঠিয়ে দিন।\n"
+            "২. অনুমতি দেওয়ার পর ব্রাউজারের রিডাইরেক্ট লিংক বা code=... অংশটি কপি করে এই চ্যাটে পাঠিয়ে দিন।\n"
             "একবার সেটআপ হয়ে গেলে পরবর্তীতে আর লগইন লিংক লাগবে না।",
-            parse_mode="Markdown",
+            disable_web_page_preview=True,
         )
 
     elif data.startswith("switch_gmail_") or data.startswith("open_saved_"):
