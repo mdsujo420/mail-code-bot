@@ -33,6 +33,7 @@ PENDING_FILE = DATA_DIR / "pending_items.json"
 
 awaiting_username = {}
 temp_records = {}
+message_to_rec_id = {}
 
 
 def ensure_files():
@@ -70,7 +71,31 @@ def is_authorized(user_id: int) -> bool:
 
 
 def extract_codes(text: str):
-    return re.findall(r"\b\d{4,8}\b", text or "")
+    raw_codes = re.findall(r"\b\d{4,8}\b", text or "")
+    # সাধারণ বছর বা অপ্রয়োজনীয় সংখ্যা বাদ দেওয়ার চেষ্টা (যদি বেশি কোড থাকে)
+    filtered = [c for c in raw_codes if not (len(c) == 4 and c.startswith(("19", "20")))]
+    return list(dict.fromkeys(filtered or raw_codes))
+
+
+def fetch_outlook_codes_graph(access_token: str):
+    codes = []
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json",
+    }
+    for folder_path in ["me/messages?$top=5&$select=subject,bodyPreview,from", "me/mailFolders/JunkEmail/messages?$top=3&$select=subject,bodyPreview"]:
+        url = f"https://graph.microsoft.com/v1.0/{folder_path}"
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                for msg in data.get("value", []):
+                    subj = msg.get("subject") or ""
+                    preview = msg.get("bodyPreview") or ""
+                    codes.extend(extract_codes(f"{subj} {preview}"))
+        except Exception:
+            continue
+    return list(dict.fromkeys(codes))
 
 
 def check_outlook_oauth(refresh_token: str, client_id: str):
@@ -79,14 +104,16 @@ def check_outlook_oauth(refresh_token: str, client_id: str):
         "client_id": client_id,
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
-        "scope": "https://graph.microsoft.com/.default",
+        "scope": "https://graph.microsoft.com/Mail.Read offline_access",
     }).encode("utf-8")
     req = urllib.request.Request(token_url, data=payload, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-            if "access_token" in body:
-                return True, "ACTIVE", []
+            access_token = body.get("access_token")
+            if access_token:
+                codes = fetch_outlook_codes_graph(access_token)
+                return True, "ACTIVE", codes
             return False, "টোকেন পাওয়া যায়নি", []
     except urllib.error.HTTPError as e:
         err_text = e.read().decode("utf-8", errors="ignore")
@@ -139,6 +166,31 @@ def inspect_account_line(raw_line: str):
     return email_addr, False, "ফরম্যাট অসম্পূর্ণ বা ভুল", []
 
 
+def build_mail_keyboard(rec_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("💾 Save", callback_data=f"save_{rec_id}"),
+            InlineKeyboardButton("🗑️ Remove", callback_data=f"rem_{rec_id}"),
+        ],
+        [
+            InlineKeyboardButton("🔄 Refresh", callback_data=f"ref_{rec_id}"),
+        ],
+    ])
+
+
+def format_mail_card(email_addr: str, codes: list) -> str:
+    if codes:
+        code_lines = "\n".join(f"• `{c}`" for c in codes)
+        code_block = f"🔢 **কোড পাওয়া গেছে (কপি করতে ট্যাপ করুন):**\n{code_lines}"
+    else:
+        code_block = "🔢 **কোড:** নতুন কোড পাওয়া যায়নি (নতুন কোড এলে 🔄 Refresh চাপুন বা এই মেসেজে Reply দিন)"
+    return (
+        f"📧 **মেইল:** `{email_addr}`\n"
+        f"{code_block}\n\n"
+        f"এই মেইলটি সেভ করবেন নাকি রিমুভ করবেন?"
+    )
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     logger.info(f"/start received from user_id={uid}, ADMIN_ID={ADMIN_ID}")
@@ -150,6 +202,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         "স্বাগতম! মেইল পাঠান (যেমন `email|app_password` বা `email|pass|refresh_token|client_id`)।\n\n"
+        "• কোড আসলে সাথে সাথে দেখানো হবে এবং আপনি কপি করতে পারবেন।\n"
+        "• বটের মেসেজে **Reply** দিলেও অটোমেটিক কোড চেক করে পাঠাবে।\n\n"
         "কমান্ডসমূহ:\n"
         "• /saved — সেভ করা মেইল ও ইউজারনেম দেখুন\n"
         "• /check — সেভ করা মেইলগুলো সচল আছে কি না চেক করুন\n"
@@ -258,6 +312,52 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(msg.strip(), parse_mode="Markdown")
 
 
+async def refresh_record_and_respond(rec_id: str, chat_id: int, context: ContextTypes.DEFAULT_TYPE, edit_msg=None):
+    rec = temp_records.get(rec_id)
+    if not rec:
+        msg_text = "এই রেকর্ডটির মেয়াদ শেষ হয়েছে। অনুগ্রহ করে আবার মেইল পাঠান।"
+        if edit_msg:
+            await edit_msg.edit_text(msg_text)
+        else:
+            await context.bot.send_message(chat_id=chat_id, text=msg_text)
+        return
+
+    email_addr, ok, reason, codes = inspect_account_line(rec["raw"])
+    if not ok:
+        err_text = f"❌ এই মেইলটা **নষ্ট হয়ে গেছে**!\n• মেইল: `{email_addr}`\n• কারণ: {reason}"
+        if edit_msg:
+            await edit_msg.edit_text(err_text, parse_mode="Markdown")
+        else:
+            await context.bot.send_message(chat_id=chat_id, text=err_text, parse_mode="Markdown")
+        return
+
+    rec["codes"] = codes
+    card_text = format_mail_card(email_addr, codes)
+    keyboard = build_mail_keyboard(rec_id)
+
+    if edit_msg:
+        try:
+            await edit_msg.edit_text(card_text, reply_markup=keyboard, parse_mode="Markdown")
+        except Exception:
+            pass
+
+    if codes:
+        quick_codes = "  ".join(f"`{c}`" for c in codes)
+        sent_code_msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"📩 `{email_addr}` এর কোড:\n{quick_codes}",
+            parse_mode="Markdown",
+        )
+        message_to_rec_id[sent_code_msg.message_id] = rec_id
+    else:
+        sent_empty_msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"🔄 `{email_addr}` চেক করা হয়েছে — এখনও নতুন কোড আসেনি। আসলে আবার Refresh চাপুন বা এই মেসেজে Reply দিন।",
+            parse_mode="Markdown",
+        )
+        message_to_rec_id[sent_empty_msg.message_id] = rec_id
+
+
 async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -285,6 +385,10 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         email_label = rec["email"] if rec else "এই মেইলটি"
         await query.edit_message_text(f"🗑️ `{email_label}` রিমুভ করা হয়েছে। পরবর্তীতে কোড নেওয়ার সময় এটি বাদ থাকবে।", parse_mode="Markdown")
 
+    elif data.startswith("ref_"):
+        rec_id = data.replace("ref_", "", 1)
+        await refresh_record_and_respond(rec_id, query.message.chat_id, context, edit_msg=query.message)
+
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
@@ -295,6 +399,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (update.message.text or "").strip()
     if not text:
         return
+
+    # ইউজার যদি বটের কোনো মেসেজে Reply দেয়, অটোমেটিক কোড চেক করে পাঠাবে
+    if update.message.reply_to_message:
+        replied_id = update.message.reply_to_message.message_id
+        rec_id = message_to_rec_id.get(replied_id)
+        if rec_id and rec_id in temp_records:
+            await refresh_record_and_respond(rec_id, update.message.chat_id, context)
+            return
 
     if uid in awaiting_username:
         rec = awaiting_username.pop(uid)
@@ -334,21 +446,25 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     rec_id = f"{uid}_{abs(hash(text)) % 1000000}"
-    temp_records[rec_id] = {"email": email_addr, "raw": text}
+    temp_records[rec_id] = {"email": email_addr, "raw": text, "codes": codes}
 
-    code_text = ", ".join(f"`{c}`" for c in codes) if codes else "নতুন কোড পাওয়া যায়নি"
-    keyboard = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("💾 Save", callback_data=f"save_{rec_id}"),
-            InlineKeyboardButton("🗑️ Remove", callback_data=f"rem_{rec_id}"),
-        ]
-    ])
+    card_text = format_mail_card(email_addr, codes)
+    keyboard = build_mail_keyboard(rec_id)
 
-    await update.message.reply_text(
-        f"📧 মেইল: `{email_addr}`\n🔢 কোড: {code_text}\n\nএই মেইলটি সেভ করবেন নাকি রিমুভ করবেন?",
+    card_msg = await update.message.reply_text(
+        card_text,
         reply_markup=keyboard,
         parse_mode="Markdown",
     )
+    message_to_rec_id[card_msg.message_id] = rec_id
+
+    if codes:
+        quick_codes = "  ".join(f"`{c}`" for c in codes)
+        code_msg = await update.message.reply_text(
+            f"📩 `{email_addr}` এর কোড:\n{quick_codes}",
+            parse_mode="Markdown",
+        )
+        message_to_rec_id[code_msg.message_id] = rec_id
 
 
 def main():
