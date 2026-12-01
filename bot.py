@@ -91,6 +91,21 @@ def extract_codes(text: str):
     return ordered
 
 
+def request_outlook_token(refresh_token: str, client_id: str, scope: str | None = None):
+    token_url = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+    data_dict = {
+        "client_id": client_id,
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+    }
+    if scope:
+        data_dict["scope"] = scope
+    payload = urllib.parse.urlencode(data_dict).encode("utf-8")
+    req = urllib.request.Request(token_url, data=payload, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def fetch_outlook_codes_graph(access_token: str):
     codes = []
     headers = {
@@ -108,7 +123,6 @@ def fetch_outlook_codes_graph(access_token: str):
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 msgs = data.get("value", [])
-                # শেষের/নতুন মেসেজগুলো আগে চেক করার জন্য রিভার্স করা হচ্ছে
                 for msg in reversed(msgs):
                     subj = msg.get("subject") or ""
                     preview = msg.get("bodyPreview") or ""
@@ -118,76 +132,96 @@ def fetch_outlook_codes_graph(access_token: str):
                             codes.insert(0, mc)
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="ignore")
-            logger.warning(f"Graph HTTPError {e.code} on {url}: {err_body[:150]}")
+            logger.warning(f"Graph HTTPError {e.code}: {err_body[:150]}")
             continue
         except Exception as e:
-            logger.warning(f"Graph error on {url}: {e}")
+            logger.warning(f"Graph error: {e}")
             continue
     return codes
 
 
 def fetch_outlook_codes_xoauth2(email_addr: str, access_token: str):
     codes = []
-    try:
-        auth_string = f"user={email_addr}\x01auth=Bearer {access_token}\x01\x01".encode("utf-8")
-        auth_b64 = base64.b64encode(auth_string).decode("ascii")
-        imap = imaplib.IMAP4_SSL("outlook.office365.com", 993, timeout=15)
-        imap.authenticate("XOAUTH2", lambda x: auth_b64)
-        for folder in ["INBOX", "Junk"]:
-            try:
-                status, _ = imap.select(folder)
-                if status != "OK":
-                    continue
-                st, data = imap.search(None, "ALL")
-                if st == "OK" and data and data[0]:
-                    msg_ids = data[0].split()[-10:]
-                    for mid in reversed(msg_ids):
-                        _, msg_data = imap.fetch(mid, "(RFC822)")
-                        for part in msg_data:
-                            if isinstance(part, tuple):
-                                raw_msg = part[1].decode("utf-8", errors="ignore")
-                                for mc in extract_codes(raw_msg):
-                                    if mc not in codes:
-                                        codes.append(mc)
-            except Exception:
-                continue
+    auth_bytes = f"user={email_addr}\x01auth=Bearer {access_token}\x01\x01".encode("utf-8")
+    for host in ["outlook.office365.com", "imap-mail.outlook.com"]:
         try:
-            imap.logout()
-        except Exception:
-            pass
-    except Exception as e:
-        logger.warning(f"XOAUTH2 fetch skipped: {e}")
+            imap = imaplib.IMAP4_SSL(host, 993, timeout=15)
+            # imaplib নিজেই base64 এনকোড করে, তাই raw bytes দিতে হবে
+            imap.authenticate("XOAUTH2", lambda x: auth_bytes)
+            for folder in ["INBOX", "Junk", "JunkEmail"]:
+                try:
+                    status, _ = imap.select(folder)
+                    if status != "OK":
+                        continue
+                    st, data = imap.search(None, "ALL")
+                    if st == "OK" and data and data[0]:
+                        msg_ids = data[0].split()[-10:]
+                        for mid in reversed(msg_ids):
+                            _, msg_data = imap.fetch(mid, "(RFC822)")
+                            for part in msg_data:
+                                if isinstance(part, tuple):
+                                    raw_msg = part[1].decode("utf-8", errors="ignore")
+                                    for mc in extract_codes(raw_msg):
+                                        if mc not in codes:
+                                            codes.append(mc)
+                except Exception:
+                    continue
+            try:
+                imap.logout()
+            except Exception:
+                pass
+            if codes:
+                break
+        except Exception as e:
+            logger.warning(f"XOAUTH2 ({host}) skipped: {e}")
+            continue
     return codes
 
 
 def check_outlook_oauth(email_addr: str, refresh_token: str, client_id: str):
-    token_url = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
-    payload = urllib.parse.urlencode({
-        "client_id": client_id,
-        "grant_type": "refresh_token",
-        "refresh_token": refresh_token,
-    }).encode("utf-8")
-    req = urllib.request.Request(token_url, data=payload, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+    scopes_to_try = [
+        None,
+        "https://outlook.office.com/IMAP.AccessAsUser.All offline_access",
+        "https://graph.microsoft.com/Mail.Read offline_access",
+    ]
+    last_err = ""
+    for sc in scopes_to_try:
+        try:
+            body = request_outlook_token(refresh_token, client_id, scope=sc)
             access_token = body.get("access_token")
-            if access_token:
+            if not access_token:
+                continue
+            codes = []
+            if sc and "outlook.office.com" in sc:
+                codes = fetch_outlook_codes_xoauth2(email_addr, access_token)
+            elif sc and "graph.microsoft.com" in sc:
+                codes = fetch_outlook_codes_graph(access_token)
+            else:
                 codes = fetch_outlook_codes_graph(access_token)
                 if not codes:
                     codes = fetch_outlook_codes_xoauth2(email_addr, access_token)
+
+            if codes:
                 return True, "ACTIVE", codes
-            return False, "অ্যাক্সেস টোকেন পাওয়া যায়নি", []
-    except urllib.error.HTTPError as e:
-        err_text = e.read().decode("utf-8", errors="ignore")
-        logger.warning(f"Outlook OAuth HTTPError: {err_text[:200]}")
-        dead_markers = ["invalid_grant", "interaction_required", "expired", "revoked"]
-        if any(m.lower() in err_text.lower() for m in dead_markers):
-            return False, "OAuth রিফ্রেশ টোকেন নষ্ট বা মেয়াদোত্তীর্ণ", []
-        return False, f"OAuth এরর: {err_text[:120]}", []
-    except Exception as e:
-        logger.warning(f"Outlook OAuth Exception: {e}")
-        return False, f"কানেকশন এরর: {str(e)[:120]}", []
+            last_err = "OK_NO_CODE"
+        except urllib.error.HTTPError as e:
+            err_text = e.read().decode("utf-8", errors="ignore")
+            logger.warning(f"Outlook OAuth HTTPError (scope={sc}): {err_text[:180]}")
+            dead_markers = ["invalid_grant", "interaction_required", "expired", "revoked"]
+            if any(m.lower() in err_text.lower() for m in dead_markers):
+                if sc is None:
+                    last_err = "OAuth রিফ্রেশ টোকেন নষ্ট বা মেয়াদোত্তীর্ণ"
+                continue
+            last_err = f"OAuth এরর: {err_text[:120]}"
+        except Exception as e:
+            logger.warning(f"Outlook OAuth Exception (scope={sc}): {e}")
+            last_err = f"কানেকশন এরর: {str(e)[:120]}"
+
+    if last_err == "OK_NO_CODE":
+        return True, "ACTIVE", []
+    if last_err:
+        return False, last_err, []
+    return False, "OAuth রিফ্রেশ টোকেন নষ্ট বা মেয়াদোত্তীর্ণ", []
 
 
 def check_gmail_imap(email_addr: str, app_password: str):
