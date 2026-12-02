@@ -8,6 +8,16 @@ import os
 import re
 import urllib.error
 import urllib.parse
+import datetime
+import email
+import html
+import imaplib
+import json
+import logging
+import os
+import re
+import urllib.error
+import urllib.parse
 import urllib.request
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -125,6 +135,16 @@ def get_account_provider(item: dict | None = None) -> str:
         if item.get("raw"):
             return detect_provider_from_line(str(item.get("raw")))
     return "hotmail"
+
+
+def get_hotmail_saved_mails(all_mails: list | None = None) -> list:
+    mails = all_mails if all_mails is not None else get_all_saved_mails()
+    return [m for m in mails if get_account_provider(m) != "gmail"]
+
+
+def get_gmail_saved_mails(all_mails: list | None = None) -> list:
+    mails = all_mails if all_mails is not None else get_all_saved_mails()
+    return [m for m in mails if get_account_provider(m) == "gmail"]
 
 
 def get_all_saved_mails() -> list:
@@ -652,10 +672,6 @@ def build_bottom_reply_keyboard() -> ReplyKeyboardMarkup:
                 KeyboardButton("✉️ Gmail"),
             ],
             [
-                KeyboardButton("📦 Bulk Mail"),
-                KeyboardButton("✉️ Single Mail"),
-            ],
-            [
                 KeyboardButton("💾 Saved Accounts"),
                 KeyboardButton("🔍 Check All"),
             ],
@@ -684,10 +700,10 @@ def build_hotmail_hub_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-def build_single_mail_section_keyboard(saved_mails: list) -> InlineKeyboardMarkup:
+def build_single_mail_section_keyboard(hotmail_mails: list) -> InlineKeyboardMarkup:
     rows = []
     row = []
-    for item in saved_mails[:16]:
+    for item in hotmail_mails[:16]:
         uname = str(item.get("username") or "Mail").strip()
         if not uname:
             continue
@@ -847,18 +863,18 @@ def format_main_menu_card(total: int, title: str = "🛡️ MAIL GUARD BOT", use
         "────────────────────────\n"
         "• **Hotmail/Outlook:** `mail@outlook.com|refresh_token|client_id`\n"
         "• **Gmail:** `user@gmail.com|app_password`\n"
-        "• **সেকশনসমূহ:** `Hotmail / Outlook`, `Gmail`, `Bulk Mail`, `Single Mail`\n"
+        "• **সেকশনসমূহ:** `Hotmail / Outlook`, `Gmail`, `Saved Accounts`, `Check All`\n"
         "────────────────────────\n"
         "**কোনো প্রয়োজন বা দরকার হলে এখানে নক দিন।**"
     )
 
 
-def format_hotmail_hub_card(total_saved: int) -> str:
+def format_hotmail_hub_card(total_hotmail: int) -> str:
     return (
         "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
         "┃  📧 HOTMAIL / OUTLOOK  ┃\n"
         "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
-        f"• **Saved Mail:** **{total_saved}** টি\n"
+        f"• **Saved Mail:** **{total_hotmail}** টি\n"
         "────────────────────────\n"
         "• **Bulk Mail:** একসাথে অনেক মেইল কপি করে পাঠিয়ে OTP দেখুন\n"
         "• **Single Mail:** সেভ করা মেইল বা **One Time Use** দিয়ে কাজ করুন\n"
@@ -885,16 +901,16 @@ def format_gmail_section_card(gmail_mails: list) -> str:
     return "\n".join(lines)
 
 
-def format_single_mail_section_card(saved_mails: list) -> str:
+def format_single_mail_section_card(hotmail_mails: list) -> str:
     lines = [
         "┏━━━━━━━━━━━━━━━━━━━━━━┓",
         "┃    ✉️ SINGLE MAIL     ┃",
         "┗━━━━━━━━━━━━━━━━━━━━━━┛",
-        f"• **Saved Mail:** **{len(saved_mails)}** টি",
+        f"• **Saved Mail:** **{len(hotmail_mails)}** টি",
         "────────────────────────",
     ]
-    if saved_mails:
-        for item in saved_mails[:16]:
+    if hotmail_mails:
+        for item in hotmail_mails[:16]:
             uname = item.get("username", "unknown")
             addr = item.get("email", "N/A")
             lines.append(f"• 👤 `{uname}` — `{addr}`")
@@ -1043,9 +1059,9 @@ async def send_support_contact(target_message, user=None):
 
 async def send_hotmail_hub(target_message, uid: int):
     active_section[uid] = "hotmail_hub"
-    total_saved = len(get_all_saved_mails())
+    hotmail_mails = get_hotmail_saved_mails()
     await target_message.reply_text(
-        format_hotmail_hub_card(total_saved),
+        format_hotmail_hub_card(len(hotmail_mails)),
         reply_markup=build_hotmail_hub_keyboard(),
         parse_mode="Markdown",
     )
@@ -1053,8 +1069,7 @@ async def send_hotmail_hub(target_message, uid: int):
 
 async def send_gmail_section(target_message, uid: int):
     active_section[uid] = "gmail"
-    all_mails = get_all_saved_mails()
-    gmail_mails = [m for m in all_mails if get_account_provider(m) == "gmail"]
+    gmail_mails = get_gmail_saved_mails()
     kb = build_saved_list_keyboard(gmail_mails)
     await target_message.reply_text(
         format_gmail_section_card(gmail_mails),
@@ -1065,10 +1080,10 @@ async def send_gmail_section(target_message, uid: int):
 
 async def send_single_mail_section(target_message, uid: int):
     active_section[uid] = "single"
-    saved_mails = get_all_saved_mails()
+    hotmail_mails = get_hotmail_saved_mails()
     await target_message.reply_text(
-        format_single_mail_section_card(saved_mails),
-        reply_markup=build_single_mail_section_keyboard(saved_mails),
+        format_single_mail_section_card(hotmail_mails),
+        reply_markup=build_single_mail_section_keyboard(hotmail_mails),
         parse_mode="Markdown",
     )
 
@@ -1272,8 +1287,8 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     mails = get_all_saved_mails()
-    gmail_count = sum(1 for m in mails if get_account_provider(m) == "gmail")
-    hotmail_count = len(mails) - gmail_count
+    gmail_count = len(get_gmail_saved_mails(mails))
+    hotmail_count = len(get_hotmail_saved_mails(mails))
     users_data = load_json(USERS_FILE, {"allowed_users": []})
     allowed_count = len(users_data.get("allowed_users", []))
     db_mode = "MongoDB Cloud" if MONGODB_URI else "Local JSON"
