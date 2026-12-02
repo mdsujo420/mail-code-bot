@@ -628,8 +628,14 @@ def inspect_mail_line(raw_line: str, provider: str | None = None, recent_only: b
     return False, "সঠিক নিয়ম: email|refresh_token|client_id অথবা gmail|app_password", [], "?"
 
 
-def inspect_account_line(raw_line: str, provider: str | None = None, recent_only: bool = False):
-    return inspect_mail_line(raw_line, provider=provider, recent_only=recent_only)
+def inspect_account_line(
+    raw_line: str,
+    provider: str | None = None,
+    provider_hint: str | None = None,
+    recent_only: bool = False,
+):
+    effective_provider = provider if provider is not None else provider_hint
+    return inspect_mail_line(raw_line, provider=effective_provider, recent_only=recent_only)
 
 
 def build_bottom_reply_keyboard() -> ReplyKeyboardMarkup:
@@ -806,6 +812,7 @@ def format_user_commands_help_card(user=None) -> str:
         "────────────────────────\n"
         "• `/start` — মেইন মেনু ও নিচের বাটন চালু করে\n"
         "• `/bulk` — Bulk Mail সেকশন চালু করে\n"
+        "• `/stats` — বট ও সেভ মেইলের স্ট্যাটাস দেখায়\n"
         "• `/commands` বা `/help` — কমান্ড ও হেল্প দেখায়\n"
         "• `/saved` — সেভ করা সব মেইল দেখায়\n"
         "• `/code <user>` — সেভ মেইলের OTP আনে (`/code x1`)\n"
@@ -1250,6 +1257,34 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await show_main_menu(update.message, uid, title="🛡️ MAIL GUARD BOT", user=update.effective_user)
+
+
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not is_authorized(uid):
+        await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
+        return
+
+    mails = get_all_saved_mails()
+    gmail_count = sum(1 for m in mails if get_account_provider(m) == "gmail")
+    hotmail_count = len(mails) - gmail_count
+    users_data = load_json(USERS_FILE, {"allowed_users": []})
+    allowed_count = len(users_data.get("allowed_users", []))
+    db_mode = "MongoDB Cloud" if MONGODB_URI else "Local JSON"
+
+    await update.message.reply_text(
+        "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
+        "┃      📊 BOT STATS      ┃\n"
+        "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
+        f"• **Storage:** `{db_mode}`\n"
+        f"• **Total Saved:** **{len(mails)}** টি\n"
+        f"• **Hotmail/Outlook:** **{hotmail_count}** টি\n"
+        f"• **Gmail:** **{gmail_count}** টি\n"
+        f"• **Allowed Users:** **{allowed_count}** জন\n"
+        f"• **Active Bulk Items:** **{len(bulk_records)}** টি",
+        reply_markup=build_bottom_reply_keyboard(),
+        parse_mode="Markdown",
+    )
 
 
 async def cmd_bulk(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1811,6 +1846,7 @@ def main():
     logger.info("Starting Mail Guard bot polling...")
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("bulk", cmd_bulk))
     app.add_handler(CommandHandler("commands", cmd_commands_help))
     app.add_handler(CommandHandler("help", cmd_commands_help))
