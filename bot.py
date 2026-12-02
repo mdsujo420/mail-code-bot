@@ -9,6 +9,7 @@ import re
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from pymongo import MongoClient
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
@@ -32,6 +33,8 @@ ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW.isdigit() else 0
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
 GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
 GOOGLE_REDIRECT_URI = os.environ.get("GOOGLE_REDIRECT_URI", "http://localhost").strip()
+AUTH_SERVER_URL = os.environ.get("AUTH_SERVER_URL", "").strip().rstrip("/")
+MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
 
 DATA_DIR = Path("data")
 USERS_FILE = DATA_DIR / "access_users.json"
@@ -43,6 +46,18 @@ awaiting_gmail_auth = set()
 active_section = {}
 temp_records = {}
 message_to_rec_id = {}
+
+_mongo_client = None
+
+
+def get_mails_collection():
+    global _mongo_client
+    if not MONGODB_URI:
+        return None
+    if _mongo_client is None:
+        _mongo_client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=8000)
+    db = _mongo_client.get_default_database()
+    return db["saved_mails"]
 
 
 def ensure_files():
@@ -70,6 +85,78 @@ def save_json(path: Path, data):
     content = json.dumps(data, indent=2, ensure_ascii=False)
     tmp_path.write_text(content, encoding="utf-8")
     tmp_path.replace(path)
+
+
+def get_all_saved_mails() -> list:
+    col = get_mails_collection()
+    if col is not None:
+        try:
+            return list(col.find({}, {"_id": 0}))
+        except Exception as e:
+            logger.warning(f"MongoDB read failed, using JSON fallback: {e}")
+    saved_data = load_json(SAVED_FILE, {"mails": []})
+    return saved_data.get("mails", [])
+
+
+def add_saved_mail(item: dict) -> int:
+    col = get_mails_collection()
+    if col is not None:
+        try:
+            existing = col.find_one({"email": item.get("email")})
+            if existing:
+                col.update_one({"_id": existing["_id"]}, {"$set": dict(item)})
+            else:
+                col.insert_one(dict(item))
+            return col.count_documents({})
+        except Exception as e:
+            logger.warning(f"MongoDB insert failed, using JSON fallback: {e}")
+
+    saved_data = load_json(SAVED_FILE, {"mails": []})
+    mails = saved_data.get("mails", [])
+    mails.append(dict(item))
+    saved_data["mails"] = mails
+    save_json(SAVED_FILE, saved_data)
+    return len(mails)
+
+
+def remove_saved_mail_by_index(index_1_based: int):
+    col = get_mails_collection()
+    if col is not None:
+        try:
+            docs = list(col.find({}))
+            if index_1_based < 1 or index_1_based > len(docs):
+                return None
+            target = docs[index_1_based - 1]
+            col.delete_one({"_id": target["_id"]})
+            target.pop("_id", None)
+            return target
+        except Exception as e:
+            logger.warning(f"MongoDB delete failed, using JSON fallback: {e}")
+
+    saved_data = load_json(SAVED_FILE, {"mails": []})
+    mails = saved_data.get("mails", [])
+    if index_1_based < 1 or index_1_based > len(mails):
+        return None
+    removed = mails.pop(index_1_based - 1)
+    saved_data["mails"] = mails
+    save_json(SAVED_FILE, saved_data)
+    return removed
+
+
+def remove_saved_mail_by_email(email_addr: str):
+    col = get_mails_collection()
+    if col is not None:
+        try:
+            col.delete_many({"email": email_addr})
+            return
+        except Exception as e:
+            logger.warning(f"MongoDB delete by email failed: {e}")
+
+    saved_data = load_json(SAVED_FILE, {"mails": []})
+    before_len = len(saved_data.get("mails", []))
+    saved_data["mails"] = [m for m in saved_data.get("mails", []) if m.get("email") != email_addr]
+    if len(saved_data["mails"]) < before_len:
+        save_json(SAVED_FILE, saved_data)
 
 
 def is_authorized(user_id: int) -> bool:
@@ -319,7 +406,7 @@ def build_google_auth_url() -> str:
         f"&response_type=code"
         f"&scope={scope}"
         f"&access_type=offline"
-        f"&prompt=consent"
+        f"&prompt=select_account%20consent"
     )
 
 
@@ -534,19 +621,22 @@ def format_mail_card(email_addr: str, codes: list, platform: str) -> str:
     code_val = f"`{codes[0]}`" if codes else "?"
     plat_val = platform if codes and platform else "?"
     return (
-        f"📧 `{email_addr}`\n"
-        f"Code: {code_val}\n"
-        f"Platform: {plat_val}\n\n"
-        f"এই মেইলটি সেভ করবেন নাকি রিমুভ করবেন?"
+        "╭────────────────────────╮\n"
+        "│      📩 **OTP CODE CARD**      │\n"
+        "╰────────────────────────╯\n"
+        f"• **Email:** `{email_addr}`\n"
+        f"• **Code:** {code_val}\n"
+        f"• **Platform:** **{plat_val}**\n"
+        "──────────────────────────\n"
+        "নিচের বাটন থেকে সেভ, রিমুভ বা রিফ্রেশ করুন।"
     )
 
 
 async def send_hotmail_section(target_message, uid: int):
     active_section[uid] = "hotmail"
-    saved_data = load_json(SAVED_FILE, {"mails": []})
     hotmail_items = [
         (idx + 1, m)
-        for idx, m in enumerate(saved_data.get("mails", []))
+        for idx, m in enumerate(get_all_saved_mails())
         if get_account_provider(m) == "hotmail"
     ]
 
@@ -563,19 +653,20 @@ async def send_hotmail_section(target_message, uid: int):
     buttons.append([InlineKeyboardButton("🏠 Main Menu", callback_data="back_start")])
 
     text = (
-        "📧 **Hotmail / Outlook সেকশন**\n\n"
-        "• নতুন মেইল চেক করতে পাঠান: `email|refresh_token|client_id`\n"
-        "• নিচের সেভ করা বাটনে **এক ক্লিকে** কার্ড এনে **🔄 Refresh** চাপলেই লেটেস্ট OTP দেখা যাবে।"
+        "╭────────────────────────╮\n"
+        "│   📧 **HOTMAIL / OUTLOOK**   │\n"
+        "╰────────────────────────╯\n"
+        "• **নতুন মেইল:** `email|refresh_token|client_id`\n"
+        "• **সেভ করা মেইল:** নিচের বাটনে চাপলেই OTP কার্ড আসবে।"
     )
     await target_message.reply_text(text, reply_markup=InlineKeyboardMarkup(buttons), parse_mode="Markdown")
 
 
 async def send_gmail_section(target_message, uid: int):
     active_section[uid] = "gmail"
-    saved_data = load_json(SAVED_FILE, {"mails": []})
     gmail_items = [
         (idx + 1, m)
-        for idx, m in enumerate(saved_data.get("mails", []))
+        for idx, m in enumerate(get_all_saved_mails())
         if get_account_provider(m) == "gmail"
     ]
 
@@ -594,42 +685,50 @@ async def send_gmail_section(target_message, uid: int):
     buttons.append([InlineKeyboardButton("🏠 Main Menu", callback_data="back_start")])
 
     text = (
-        "✉️ **Gmail সেকশন**\n\n"
-        f"• সেভ করা Gmail অ্যাকাউন্ট: **{len(gmail_items)}** টি\n"
-        "• যেকোনো সেভ করা Gmail-এ ক্লিক করে সরাসরি তার ইনবক্স থেকে OTP তুলতে পারবেন।\n"
-        "• নতুন Gmail যুক্ত করতে নিচের **Connect New Gmail** বাটনে চাপুন (একবার সেটআপ হলে আর লগইন লিংক চাইবে না)।"
+        "╭────────────────────────╮\n"
+        "│      ✉️ **GMAIL SECTION**      │\n"
+        "╰────────────────────────╯\n"
+        f"• **সেভ করা Gmail:** **{len(gmail_items)}** টি\n"
+        "• সেভ করা অ্যাকাউন্টের বাটনে ক্লিক করে সরাসরি OTP আনুন।\n"
+        "• নতুন অ্যাকাউন্ট যুক্ত করতে নিচের লিংক বাটনে চাপুন।"
     )
     await target_message.reply_text(text, reply_markup=InlineKeyboardMarkup(buttons), parse_mode="Markdown")
 
 
 def format_saved_summary_text(mails: list) -> str:
     total, h_cnt, g_cnt = get_saved_counts(mails)
+    db_mode = "MongoDB Cloud" if MONGODB_URI else "Local JSON"
     if not mails:
         return (
-            "📌 **সেভ করা অ্যাকাউন্টের হিসাব**\n\n"
-            "• মোট সেভ করা অ্যাকাউন্ট: **0**\n"
-            "• Hotmail / Outlook: **0**\n"
-            "• Gmail: **0**\n\n"
+            "╭────────────────────────╮\n"
+            "│     📌 **SAVED ACCOUNTS**    │\n"
+            "╰────────────────────────╯\n"
+            f"• **Storage:** `{db_mode}`\n"
+            "• **Total:** **0** | Hotmail: **0** | Gmail: **0**\n\n"
             "এখনও কোনো মেইল সেভ করা হয়নি।"
         )
 
     lines = [
-        "📌 **সেভ করা অ্যাকাউন্টের হিসাব**\n",
-        f"• মোট সেভ করা অ্যাকাউন্ট: **{total}**",
-        f"• Hotmail / Outlook: **{h_cnt}**",
-        f"• Gmail: **{g_cnt}**\n",
-        "তালিকা:",
+        "╭────────────────────────╮",
+        "│     📌 **SAVED ACCOUNTS**    │",
+        "╰────────────────────────╯",
+        f"• **Storage:** `{db_mode}`",
+        f"• **Total:** **{total}** | Hotmail: **{h_cnt}** | Gmail: **{g_cnt}**",
+        "──────────────────────────",
     ]
     for idx, item in enumerate(mails, start=1):
-        prov_tag = "Gmail" if get_account_provider(item) == "gmail" else "Hotmail/Outlook"
-        lines.append(f"#{idx} [{prov_tag}] | `{item.get('username')}` | `{item.get('email')}`")
-    lines.append("\n• কোড দেখতে: `/code <নম্বর বা ইউজারনেম>`\n• রিমুভ করতে: `/del <নম্বর>`")
+        prov_tag = "Gmail" if get_account_provider(item) == "gmail" else "Hotmail"
+        lines.append(f"`#{idx}` [{prov_tag}] `{item.get('username')}` → `{item.get('email')}`")
+    lines.extend([
+        "──────────────────────────",
+        "• `/code <নম্বর>` — OTP দেখুন",
+        "• `/del <নম্বর>` — ডিলিট করুন",
+    ])
     return "\n".join(lines)
 
 
 async def open_saved_account_card(target_message, uid: int, serial: int):
-    saved_data = load_json(SAVED_FILE, {"mails": []})
-    mails = saved_data.get("mails", [])
+    mails = get_all_saved_mails()
     if serial < 1 or serial > len(mails):
         await target_message.reply_text("সেভ করা এই অ্যাকাউন্টটি পাওয়া যায়নি।")
         return
@@ -670,17 +769,19 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    saved_data = load_json(SAVED_FILE, {"mails": []})
-    total, h_cnt, g_cnt = get_saved_counts(saved_data.get("mails", []))
+    mails = get_all_saved_mails()
+    total, h_cnt, g_cnt = get_saved_counts(mails)
 
     await update.message.reply_text(
-        "স্বাগতম! আপনি কোন সেকশনটি ব্যবহার করতে চান তা নির্বাচন করুন:\n\n"
-        f"📊 **সেভ করা হিসাব:** মোট **{total}** | Hotmail/Outlook: **{h_cnt}** | Gmail: **{g_cnt}**\n\n"
-        "কমান্ডসমূহ:\n"
-        "• `/saved` — সেভ করা মেইলের সংখ্যা ও লিস্ট\n"
-        "• `/code <নম্বর বা ইউজারনেম>` — কোড আনুন\n"
-        "• `/del <নম্বর>` — সেভ করা মেইল ডিলিট করুন\n"
-        "• `/check` — সেভ করা মেইলগুলো সচল আছে কি না চেক করুন",
+        "╭────────────────────────╮\n"
+        "│      🤖 **MAIL GUARD BOT**     │\n"
+        "╰────────────────────────╯\n"
+        f"• **Saved:** **{total}** (Gmail: **{g_cnt}** | Hotmail: **{h_cnt}**)\n"
+        "──────────────────────────\n"
+        "• `/saved` — সেভ করা লিস্ট\n"
+        "• `/code <নম্বর>` — OTP কোড আনুন\n"
+        "• `/del <নম্বর>` — মেইল ডিলিট করুন\n"
+        "• `/check` — সব মেইল চেক করুন",
         reply_markup=build_start_keyboard(),
         parse_mode="Markdown",
     )
@@ -743,8 +844,7 @@ async def cmd_saved(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
         return
 
-    saved_data = load_json(SAVED_FILE, {"mails": []})
-    mails = saved_data.get("mails", [])
+    mails = get_all_saved_mails()
     await update.message.reply_text(format_saved_summary_text(mails), parse_mode="Markdown")
 
 
@@ -756,23 +856,19 @@ async def cmd_del(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("ব্যবহার: /del <সিরিয়াল নম্বর> (যেমন `/del 1`)", parse_mode="Markdown")
         return
 
-    saved_data = load_json(SAVED_FILE, {"mails": []})
-    mails = saved_data.get("mails", [])
     arg = context.args[0].replace("#", "").strip()
     if not arg.isdigit():
         await update.message.reply_text("সঠিক সিরিয়াল নম্বর দিন (যেমন `/del 1`)", parse_mode="Markdown")
         return
 
     idx = int(arg)
-    if idx < 1 or idx > len(mails):
+    removed_item = remove_saved_mail_by_index(idx)
+    if not removed_item:
         await update.message.reply_text(f"#{idx} নম্বরে কোনো সেভ করা মেইল নেই।")
         return
 
-    removed_item = mails.pop(idx - 1)
-    save_json(SAVED_FILE, saved_data)
     await update.message.reply_text(
-        f"🗑️ রিমুভ করা হয়েছে: `#{idx}` | `{removed_item.get('username')}` (`{removed_item.get('email')}`)\n"
-        f"এখন চাইলে এই মেইলটি আবার পাঠিয়ে নতুন করে কোড নিতে বা সেভ করতে পারেন।",
+        f"🗑️ রিমুভ করা হয়েছে: `#{idx}` | `{removed_item.get('username')}` (`{removed_item.get('email')}`)",
         parse_mode="Markdown",
     )
 
@@ -785,8 +881,7 @@ async def cmd_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("ব্যবহার: `/code <নম্বর বা ইউজারনেম>` (যেমন `/code 1`)", parse_mode="Markdown")
         return
 
-    saved_data = load_json(SAVED_FILE, {"mails": []})
-    mails = saved_data.get("mails", [])
+    mails = get_all_saved_mails()
     query_str = " ".join(context.args).replace("#", "").strip()
 
     target = None
@@ -827,8 +922,7 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
         return
 
-    saved_data = load_json(SAVED_FILE, {"mails": []})
-    mails = saved_data.get("mails", [])
+    mails = get_all_saved_mails()
     if not mails:
         await update.message.reply_text("চেক করার মতো কোনো সেভ করা মেইল নেই।")
         return
@@ -841,7 +935,7 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ok, reason, _, _ = inspect_account_line(item.get("raw", ""), provider_hint=prov)
         if not ok:
             uname = item.get("username", "unknown")
-            alerts.append(f"⚠️ অ্যালার্ট! #{idx} নম্বর (ইউজারনেম: `{uname}`) মেইলটি **নষ্ট হয়ে গেছে** (`{email_addr}`) — {reason}")
+            alerts.append(f"⚠️ #{idx} (`{uname}`) — নষ্ট (`{email_addr}`) — {reason}")
         else:
             alive.append(f"✅ #{idx} | `{item.get('username')}` (`{email_addr}`) — সচল")
 
@@ -902,26 +996,24 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "back_start":
         active_section.pop(uid, None)
         awaiting_gmail_auth.discard(uid)
-        saved_data = load_json(SAVED_FILE, {"mails": []})
-        total, h_cnt, g_cnt = get_saved_counts(saved_data.get("mails", []))
+        mails = get_all_saved_mails()
+        total, h_cnt, g_cnt = get_saved_counts(mails)
         await query.message.reply_text(
             "🏠 **মেইন মেনু**\n\n"
-            f"📊 মোট সেভ করা অ্যাকাউন্ট: **{total}** | Hotmail/Outlook: **{h_cnt}** | Gmail: **{g_cnt}**\n"
-            "একটি সেকশন বেছে নিন:",
+            f"📊 সেভ করা: **{total}** | Hotmail: **{h_cnt}** | Gmail: **{g_cnt}**",
             reply_markup=build_start_keyboard(),
             parse_mode="Markdown",
         )
 
     elif data == "menu_saved":
-        saved_data = load_json(SAVED_FILE, {"mails": []})
+        mails = get_all_saved_mails()
         await query.message.reply_text(
-            format_saved_summary_text(saved_data.get("mails", [])),
+            format_saved_summary_text(mails),
             parse_mode="Markdown",
         )
 
     elif data == "menu_check":
-        saved_data = load_json(SAVED_FILE, {"mails": []})
-        mails = saved_data.get("mails", [])
+        mails = get_all_saved_mails()
         if not mails:
             await query.message.reply_text("চেক করার মতো কোনো সেভ করা মেইল নেই।")
             return
@@ -933,6 +1025,20 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
     elif data == "gmail_auth_link":
+        if AUTH_SERVER_URL:
+            login_link = f"{AUTH_SERVER_URL}/login?uid={uid}"
+            await query.message.reply_text(
+                "╭────────────────────────╮\n"
+                "│     🔗 **GMAIL LOGIN LINK**    │\n"
+                "╰────────────────────────╯\n"
+                f"{login_link}\n\n"
+                "১. লিংকে গিয়ে Google অ্যাকাউন্ট লগইন বা সিলেক্ট করুন।\n"
+                "২. অনুমতি দিলে ডাটাবেসে সেভ হবে এবং বটে মেসেজ আসবে।",
+                disable_web_page_preview=True,
+                parse_mode="Markdown",
+            )
+            return
+
         if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
             await query.message.reply_text(
                 "⚠️ Gmail OAuth লিংক তৈরি করতে GOOGLE_CLIENT_ID এবং GOOGLE_CLIENT_SECRET সেট করা থাকতে হবে।"
@@ -943,8 +1049,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text(
             "🔗 Google লগইন লিংক\n\n"
             f"১. এই লিংকে গিয়ে Gmail-এ লগইন করে অনুমতি দিন:\n{auth_url}\n\n"
-            "২. অনুমতি দেওয়ার পর ব্রাউজারের রিডাইরেক্ট লিংক বা code=... অংশটি কপি করে এই চ্যাটে পাঠিয়ে দিন।\n"
-            "একবার সেটআপ হয়ে গেলে পরবর্তীতে আর লগইন লিংক লাগবে না।",
+            "২. অনুমতি দেওয়ার পর ব্রাউজারের রিডাইরেক্ট লিংক বা code=... অংশটি কপি করে এই চ্যাটে পাঠিয়ে দিন।",
             disable_web_page_preview=True,
         )
 
@@ -970,13 +1075,9 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         rec_id = data.replace("rem_", "", 1)
         rec = temp_records.pop(rec_id, None)
         email_label = rec["email"] if rec else "এই মেইলটি"
-        saved_data = load_json(SAVED_FILE, {"mails": []})
-        before_len = len(saved_data.get("mails", []))
-        saved_data["mails"] = [m for m in saved_data.get("mails", []) if m.get("email") != email_label]
-        if len(saved_data["mails"]) < before_len:
-            save_json(SAVED_FILE, saved_data)
+        remove_saved_mail_by_email(email_label)
         await query.edit_message_text(
-            f"🗑️ `{email_label}` রিমুভ করা হয়েছে। চাইলে এখনই আবার মেইল পাঠিয়ে কোড নিতে পারেন।",
+            f"🗑️ `{email_label}` রিমুভ করা হয়েছে।",
             parse_mode="Markdown",
         )
 
@@ -1005,19 +1106,22 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if uid in awaiting_username:
         rec = awaiting_username.pop(uid)
         username_label = text.replace("\n", " ").strip()
-        saved_data = load_json(SAVED_FILE, {"mails": []})
         provider_val = rec.get("provider") or ("gmail" if rec["email"].lower().endswith("@gmail.com") else "hotmail")
-        saved_data["mails"].append({
+        serial = add_saved_mail({
             "username": username_label,
             "email": rec["email"],
             "provider": provider_val,
             "raw": rec["raw"],
             "saved_by": uid,
         })
-        save_json(SAVED_FILE, saved_data)
-        serial = len(saved_data["mails"])
         await update.message.reply_text(
-            f"✅ সেভ হয়ে গেছে!\n• সিরিয়াল: `#{serial}`\n• ইউজারনেম: `{username_label}`\n• সেকশন: `{provider_val}`\n• মেইল: `{rec['email']}`",
+            "╭────────────────────────╮\n"
+            "│      ✅ **SAVED IN DB**      │\n"
+            "╰────────────────────────╯\n"
+            f"• **Serial:** `#{serial}`\n"
+            f"• **Username:** `{username_label}`\n"
+            f"• **Type:** `{provider_val}`\n"
+            f"• **Email:** `{rec['email']}`",
             parse_mode="Markdown",
         )
         return
