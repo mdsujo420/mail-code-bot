@@ -482,8 +482,10 @@ def request_outlook_token(refresh_token: str, client_id: str, scope: str | None 
 
 
 def fetch_outlook_graph(access_token: str, recent_only: bool = False):
+    if not access_token or not isinstance(access_token, str) or len(access_token.strip()) < 10:
+        return [], "?"
     headers = {
-        "Authorization": f"Bearer {access_token}",
+        "Authorization": f"Bearer {access_token.strip()}",
         "Accept": "application/json",
     }
     endpoints = [
@@ -511,6 +513,9 @@ def fetch_outlook_graph(access_token: str, recent_only: bool = False):
                         return codes, platform
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="ignore")
+            if e.code == 401:
+                logger.debug(f"Graph 401 skipped (falling back to XOAUTH2): {err_body[:100]}")
+                return [], "?"
             logger.warning(f"Graph HTTPError {e.code}: {err_body[:150]}")
             continue
         except Exception as e:
@@ -520,7 +525,9 @@ def fetch_outlook_graph(access_token: str, recent_only: bool = False):
 
 
 def fetch_outlook_xoauth2(email_addr: str, access_token: str, recent_only: bool = False):
-    auth_bytes = f"user={email_addr}\x01auth=Bearer {access_token}\x01\x01".encode("utf-8")
+    if not access_token or not isinstance(access_token, str):
+        return [], "?"
+    auth_bytes = f"user={email_addr}\x01auth=Bearer {access_token.strip()}\x01\x01".encode("utf-8")
     for host in ["outlook.office365.com", "imap-mail.outlook.com"]:
         try:
             imap = imaplib.IMAP4_SSL(host, 993, timeout=15)
@@ -554,23 +561,23 @@ def fetch_outlook_xoauth2(email_addr: str, access_token: str, recent_only: bool 
             except Exception:
                 pass
         except Exception as e:
-            logger.warning(f"XOAUTH2 ({host}) skipped: {e}")
+            logger.debug(f"XOAUTH2 ({host}) skipped: {e}")
             continue
     return [], "?"
 
 
 def check_outlook_oauth(email_addr: str, refresh_token: str, client_id: str, recent_only: bool = False):
     scopes_to_try = [
-        None,
         "https://outlook.office.com/IMAP.AccessAsUser.All offline_access",
         "https://graph.microsoft.com/Mail.Read offline_access",
+        None,
     ]
     last_err = ""
     for sc in scopes_to_try:
         try:
             body = request_outlook_token(refresh_token, client_id, scope=sc)
             access_token = body.get("access_token")
-            if not access_token:
+            if not access_token or not isinstance(access_token, str):
                 continue
 
             codes, platform = [], "?"
@@ -579,16 +586,15 @@ def check_outlook_oauth(email_addr: str, refresh_token: str, client_id: str, rec
             elif sc and "graph.microsoft.com" in sc:
                 codes, platform = fetch_outlook_graph(access_token, recent_only=recent_only)
             else:
-                codes, platform = fetch_outlook_graph(access_token, recent_only=recent_only)
+                codes, platform = fetch_outlook_xoauth2(email_addr, access_token, recent_only=recent_only)
                 if not codes:
-                    codes, platform = fetch_outlook_xoauth2(email_addr, access_token, recent_only=recent_only)
+                    codes, platform = fetch_outlook_graph(access_token, recent_only=recent_only)
 
             if codes:
                 return True, "ACTIVE", codes, platform
             last_err = "OK_NO_CODE"
         except urllib.error.HTTPError as e:
             err_text = e.read().decode("utf-8", errors="ignore")
-            logger.warning(f"Outlook OAuth HTTPError (scope={sc}): {err_text[:180]}")
             dead_markers = ["invalid_grant", "interaction_required", "expired", "revoked"]
             if any(m.lower() in err_text.lower() for m in dead_markers):
                 if sc is None:
@@ -596,7 +602,7 @@ def check_outlook_oauth(email_addr: str, refresh_token: str, client_id: str, rec
                 continue
             last_err = f"OAuth এরর: {err_text[:120]}"
         except Exception as e:
-            logger.warning(f"Outlook OAuth Exception (scope={sc}): {e}")
+            logger.debug(f"Outlook OAuth Exception (scope={sc}): {e}")
             last_err = f"কানেকশন এরর: {str(e)[:120]}"
 
     if last_err == "OK_NO_CODE":
