@@ -8,6 +8,16 @@ import os
 import re
 import urllib.error
 import urllib.parse
+import base64
+import email
+import html
+import imaplib
+import json
+import logging
+import os
+import re
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from pymongo import MongoClient
@@ -841,6 +851,28 @@ def format_check_all_card(mails: list) -> str:
     return "\n".join(lines)
 
 
+def format_gmail_login_card(login_link: str, is_auth_server: bool = True) -> str:
+    if is_auth_server:
+        return (
+            "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
+            "┃   🔗 GMAIL LOGIN LINK ┃\n"
+            "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
+            "১. নিচের লিংকে গিয়ে Google লগইন করুন।\n"
+            "২. অনুমতি দিলে সেভ হয়ে যাবে।\n"
+            "────────────────────────\n"
+            f"🔗 `{login_link}`"
+        )
+    return (
+        "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
+        "┃   🔗 GOOGLE OAUTH LINK ┃\n"
+        "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
+        "১. নিচের লিংকে গিয়ে অনুমতি দিন।\n"
+        "২. রিডাইরেক্ট লিংক বা `code=` পাঠান।\n"
+        "────────────────────────\n"
+        f"🔗 `{login_link}`"
+    )
+
+
 async def send_hotmail_section(target_message, uid: int):
     active_section[uid] = "hotmail"
     hotmail_items = [
@@ -1248,12 +1280,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if AUTH_SERVER_URL:
             login_link = f"{AUTH_SERVER_URL}/login?uid={uid}"
             await query.message.reply_text(
-                "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
-                "┃   🔗 GMAIL LOGIN LINK ┃\n"
-                "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
-                f"{login_link}\n\n"
-                "১. লিংকে গিয়ে Google লগইন করুন।\n"
-                "২. অনুমতি দিলে সেভ হবে।",
+                format_gmail_login_card(login_link, is_auth_server=True),
                 disable_web_page_preview=True,
                 parse_mode="Markdown",
             )
@@ -1267,10 +1294,9 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         awaiting_gmail_auth.add(uid)
         auth_url = build_google_auth_url()
         await query.message.reply_text(
-            "🔗 Google লগইন লিংক\n\n"
-            f"১. লিংকে গিয়ে অনুমতি দিন:\n{auth_url}\n\n"
-            "২. রিডাইরেক্ট লিংক বা code=... পাঠিয়ে দিন।",
+            format_gmail_login_card(auth_url, is_auth_server=False),
             disable_web_page_preview=True,
+            parse_mode="Markdown",
         )
 
     elif data.startswith("codeu_"):
