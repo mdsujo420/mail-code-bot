@@ -38,6 +38,7 @@ jobs:
 
       - name: Run bot and worker together
         env:
+          BOT_NAME: ${{ secrets.BOT_NAME }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           ADMIN_ID: ${{ secrets.ADMIN_ID }}
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
@@ -45,6 +46,14 @@ jobs:
           GOOGLE_REDIRECT_URI: ${{ secrets.GOOGLE_REDIRECT_URI }}
           AUTH_SERVER_URL: ${{ secrets.AUTH_SERVER_URL }}
           MONGODB_URI: ${{ secrets.MONGODB_URI }}
+          INVOICE_CHANNEL_ID: ${{ secrets.INVOICE_CHANNEL_ID }}
+          BKASH_NUMBER: ${{ secrets.BKASH_NUMBER }}
+          NAGAD_NUMBER: ${{ secrets.NAGAD_NUMBER }}
+          BINANCE_UID: ${{ secrets.BINANCE_UID }}
+          USD_RATE: ${{ secrets.USD_RATE }}
+          PRICE_15_DAYS: ${{ secrets.PRICE_15_DAYS }}
+          PRICE_30_DAYS: ${{ secrets.PRICE_30_DAYS }}
+          SUPPORT_USERNAME: ${{ secrets.SUPPORT_USERNAME }}
           DURATION_MINUTES: ${{ inputs.minutes }}
           CHECK_INTERVAL_SECONDS: ${{ inputs.interval_seconds }}
         run: |
