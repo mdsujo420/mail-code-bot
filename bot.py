@@ -566,6 +566,10 @@ def inspect_hotmail_line(raw_line: str, recent_only: bool = False):
     return False, "সঠিক নিয়ম: email|refresh_token|client_id", [], "?"
 
 
+def inspect_account_line(raw_line: str, provider: str | None = None, recent_only: bool = False):
+    return inspect_hotmail_line(raw_line, recent_only=recent_only)
+
+
 def build_bottom_reply_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         [
