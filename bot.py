@@ -50,23 +50,33 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_ID_RAW = os.environ.get("ADMIN_ID", "0").strip()
 ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW.isdigit() else 0
 
-INVOICE_CHANNEL_RAW = (
-    os.environ.get("INVOICE_CHANNEL_ID")
-    or os.environ.get("BOT_INVOICE_CHANNEL_ID")
-    or "0"
-).strip()
-try:
-    INVOICE_CHANNEL_ID = int(INVOICE_CHANNEL_RAW)
-except ValueError:
-    INVOICE_CHANNEL_ID = 0
 
-BKASH_NUMBER = os.environ.get("BKASH_NUMBER", "").strip()
-NAGAD_NUMBER = os.environ.get("NAGAD_NUMBER", "").strip()
-BINANCE_UID = os.environ.get("BINANCE_UID", "").strip()
+def _parse_int_env(keys: list[str], default_val: int = 0) -> int:
+    for k in keys:
+        raw = (os.environ.get(k) or "").strip()
+        if not raw:
+            continue
+        m = re.search(r"-?\d+", raw)
+        if m:
+            try:
+                return int(m.group(0))
+            except ValueError:
+                continue
+    return default_val
+
+
+INVOICE_CHANNEL_ID = _parse_int_env(
+    ["INVOICE_CHANNEL_ID", "BOT_INVOICE_CHANNEL_ID", "PAYMENT_CHANNEL_ID"],
+    0,
+)
+
+BKASH_NUMBER = (os.environ.get("BKASH_NUMBER") or "").strip()
+NAGAD_NUMBER = (os.environ.get("NAGAD_NUMBER") or "").strip()
+BINANCE_UID = (os.environ.get("BINANCE_UID") or "").strip()
 
 
 def _parse_float_env(key: str, default_val: float) -> float:
-    raw = os.environ.get(key, "").strip()
+    raw = (os.environ.get(key) or "").strip()
     if not raw:
         return default_val
     cleaned = re.sub(r"[^0-9.]", "", raw)
@@ -81,13 +91,13 @@ USD_RATE = _parse_float_env("USD_RATE", 120.0)
 PRICE_15_DAYS = _parse_float_env("PRICE_15_DAYS", 1.20)
 PRICE_30_DAYS = _parse_float_env("PRICE_30_DAYS", 2.00)
 
-SUPPORT_USERNAME = os.environ.get("SUPPORT_USERNAME", "").strip().lstrip("@")
-SUPPORT_PHONE = os.environ.get("SUPPORT_PHONE", "").strip()
-SUPPORT_FIRST_NAME = os.environ.get("SUPPORT_FIRST_NAME", "Support").strip() or "Support"
-SUPPORT_LAST_NAME = os.environ.get("SUPPORT_LAST_NAME", "").strip()
+SUPPORT_USERNAME = (os.environ.get("SUPPORT_USERNAME") or "").strip().lstrip("@")
+SUPPORT_PHONE = (os.environ.get("SUPPORT_PHONE") or "").strip()
+SUPPORT_FIRST_NAME = (os.environ.get("SUPPORT_FIRST_NAME") or "Support").strip() or "Support"
+SUPPORT_LAST_NAME = (os.environ.get("SUPPORT_LAST_NAME") or "").strip()
 
-MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
-MONGODB_DB_NAME = os.environ.get("MONGODB_DB", "mail_bot_db").strip() or "mail_bot_db"
+MONGODB_URI = (os.environ.get("MONGODB_URI") or "").strip()
+MONGODB_DB_NAME = (os.environ.get("MONGODB_DB") or "mail_bot_db").strip() or "mail_bot_db"
 
 BULK_RECENT_WINDOW_SECONDS = 600
 TRIAL_DAYS = 7
@@ -171,6 +181,11 @@ def get_plan_usd_price(plan_key: str) -> float:
 
 def get_plan_bdt_price(plan_key: str) -> float:
     return round(get_plan_usd_price(plan_key) * USD_RATE, 2)
+
+
+def get_plan_stars_amount(plan_key: str) -> int:
+    usd_val = get_plan_usd_price(plan_key)
+    return max(1, int(round(usd_val * 50)))
 
 
 def get_user_sub(user_id: int) -> dict | None:
@@ -906,10 +921,11 @@ def build_plans_keyboard(user_id: int) -> InlineKeyboardMarkup:
 
 
 def build_payment_methods_keyboard(plan_key: str) -> InlineKeyboardMarkup:
+    stars_amt = get_plan_stars_amount(plan_key)
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🟡 Binance UID", callback_data=f"pay_binance_{plan_key}"),
-            InlineKeyboardButton("⭐ Telegram Stars", callback_data=f"pay_stars_{plan_key}"),
+            InlineKeyboardButton(f"⭐ Direct Stars ({stars_amt}★)", callback_data=f"pay_stars_{plan_key}"),
         ],
         [
             InlineKeyboardButton("💖 bKash", callback_data=f"pay_bkash_{plan_key}"),
@@ -1115,10 +1131,8 @@ def format_main_menu_card(user_id: int, total: int, title: str = "👑 MAIL GUAR
         "──────────────────────────────\n"
         "• **Hotmail/Outlook:** `mail|refresh_token|client_id`\n"
         "• **Gmail:** `user@gmail.com|app_password`\n"
-        "• **15-Day / 30-Day:** `${PRICE_15_DAYS:.2f}` / `${PRICE_30_DAYS:.2f}`\n".replace(
-            "${PRICE_15_DAYS:.2f}", f"${PRICE_15_DAYS:.2f}"
-        ).replace("${PRICE_30_DAYS:.2f}", f"${PRICE_30_DAYS:.2f}")
-        + "──────────────────────────────\n"
+        f"• **15-Day / 30-Day:** `${PRICE_15_DAYS:.2f}` / `${PRICE_30_DAYS:.2f}`\n"
+        "──────────────────────────────\n"
         "**কোনো প্রয়োজন বা দরকার হলে এখানে নক দিন।**"
     )
 
@@ -1147,7 +1161,7 @@ def format_plans_overview_card(user_id: int) -> str:
         f"**৪. 30-Day Plan (`${PRICE_30_DAYS:.2f}` / `{bdt_30:g} ৳`):**\n"
         "• সবকিছু আনলিমিটেড\n"
         "──────────────────────────────\n"
-        "**পেমেন্ট:** `Binance UID` • `Telegram Stars` • `bKash` • `Nagad`"
+        "**পেমেন্ট:** `Binance UID` • `Direct Stars` • `bKash` • `Nagad`"
     )
 
 
@@ -1319,6 +1333,7 @@ def format_check_all_card(mails: list) -> str:
 def format_payment_instructions(method_code: str, plan_key: str) -> tuple[str, str]:
     usd_amt = get_plan_usd_price(plan_key)
     bdt_amt = get_plan_bdt_price(plan_key)
+    stars_amt = get_plan_stars_amount(plan_key)
     plan_label = "15-Day Plan" if plan_key == "pro_15" else "30-Day Unlimited Plan"
 
     if method_code == "bkash":
@@ -1368,25 +1383,21 @@ def format_payment_instructions(method_code: str, plan_key: str) -> tuple[str, s
 
     msg = (
         "╔══════════════════════════════╗\n"
-        "║     ⭐ TELEGRAM STARS PAY    ║\n"
+        "║     ⭐ DIRECT STARS PAY      ║\n"
         "╚══════════════════════════════╝\n"
         f"• **Bot:** **{BOT_NAME}**\n"
         f"• **Plan:** **{plan_label}**\n"
-        f"• **Amount:** **`${usd_amt:.2f}`** (`{bdt_amt:g} ৳` @ `{USD_RATE:g} ৳/$`)\n"
+        f"• **Amount:** **`{stars_amt} Stars`** (`${usd_amt:.2f}` / `{bdt_amt:g} ৳`)\n"
         "──────────────────────────────\n"
-        "Stars পেমেন্টের **TrxID / রেফারেন্স** এবং **Screenshot** পাঠান (ইনভয়েসে যাবে)।"
+        "Direct Stars পেমেন্টের **TrxID / রেফারেন্স** এবং **Screenshot** পাঠান (ইনভয়েসে যাবে)।"
     )
-    return "Telegram Stars", msg
+    return "Direct Stars", msg
 
 
 async def send_support_contact(target_message, user=None):
-    uname_disp = get_support_user_display(user)
-    first_name = get_support_name_display(user).split()[0] if get_support_name_display(user) else "Support"
-    last_name = SUPPORT_LAST_NAME or (
-        " ".join(get_support_name_display(user).split()[1:])
-        if len(get_support_name_display(user).split()) > 1
-        else ""
-    )
+    uname_disp = f"@{SUPPORT_USERNAME}" if SUPPORT_USERNAME else "সেট করা নেই"
+    first_name = SUPPORT_FIRST_NAME or "Support"
+    last_name = SUPPORT_LAST_NAME or ""
 
     if SUPPORT_PHONE:
         try:
