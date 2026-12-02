@@ -8,6 +8,16 @@ import os
 import re
 import time
 import urllib.error
+import datetime
+import email
+import html
+import imaplib
+import json
+import logging
+import os
+import re
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from email.utils import parsedate_to_datetime
@@ -35,6 +45,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("mail_guard_bot")
 
+BOT_NAME = os.environ.get("BOT_NAME", "Mail Guard Bot").strip() or "Mail Guard Bot"
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_ID_RAW = os.environ.get("ADMIN_ID", "0").strip()
 ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW.isdigit() else 0
@@ -48,6 +59,27 @@ try:
     INVOICE_CHANNEL_ID = int(INVOICE_CHANNEL_RAW)
 except ValueError:
     INVOICE_CHANNEL_ID = 0
+
+BKASH_NUMBER = os.environ.get("BKASH_NUMBER", "").strip()
+NAGAD_NUMBER = os.environ.get("NAGAD_NUMBER", "").strip()
+BINANCE_UID = os.environ.get("BINANCE_UID", "").strip()
+
+
+def _parse_float_env(key: str, default_val: float) -> float:
+    raw = os.environ.get(key, "").strip()
+    if not raw:
+        return default_val
+    cleaned = re.sub(r"[^0-9.]", "", raw)
+    try:
+        val = float(cleaned)
+        return val if val > 0 else default_val
+    except ValueError:
+        return default_val
+
+
+USD_RATE = _parse_float_env("USD_RATE", 120.0)
+PRICE_15_DAYS = _parse_float_env("PRICE_15_DAYS", 1.20)
+PRICE_30_DAYS = _parse_float_env("PRICE_30_DAYS", 2.00)
 
 SUPPORT_USERNAME = os.environ.get("SUPPORT_USERNAME", "").strip().lstrip("@")
 SUPPORT_PHONE = os.environ.get("SUPPORT_PHONE", "").strip()
@@ -133,6 +165,14 @@ def save_json(path: Path, data):
     tmp_path.replace(path)
 
 
+def get_plan_usd_price(plan_key: str) -> float:
+    return PRICE_15_DAYS if plan_key == "pro_15" else PRICE_30_DAYS
+
+
+def get_plan_bdt_price(plan_key: str) -> float:
+    return round(get_plan_usd_price(plan_key) * USD_RATE, 2)
+
+
 def get_user_sub(user_id: int) -> dict | None:
     col = get_subs_collection()
     if col is not None:
@@ -168,6 +208,7 @@ def get_effective_plan(user_id: int) -> dict:
             "expires_at": None,
             "trial_used": True,
             "day_number": 0,
+            "notice_sent": False,
         }
 
     sub = get_user_sub(user_id)
@@ -230,10 +271,7 @@ def get_all_saved_mails(owner_id: int | None = None) -> list:
     col = get_mails_collection()
     if col is not None:
         try:
-            docs = list(col.find(query, {"_id": 0}))
-            if owner_id is not None:
-                return docs
-            return docs
+            return list(col.find(query, {"_id": 0}))
         except Exception as e:
             logger.warning(f"MongoDB read failed, using JSON fallback: {e}")
     saved_data = load_json(SAVED_FILE, {"mails": []})
@@ -456,11 +494,20 @@ def is_authorized(user_id: int) -> bool:
     return plan_info["plan"] in ("free", "trial_7", "pro_15", "pro_30")
 
 
+def is_section_unlocked(user_id: int, section_key: str) -> bool:
+    if ADMIN_ID != 0 and user_id == ADMIN_ID:
+        return True
+    plan_info = get_effective_plan(user_id)
+    if plan_info["plan"] in ("trial_7", "pro_15", "pro_30"):
+        return True
+    return section_key in ("hotmail_hub", "onetime")
+
+
 def can_save_mail(user_id: int, provider: str) -> tuple[bool, str]:
     plan_info = get_effective_plan(user_id)
     plan = plan_info["plan"]
     if plan == "free":
-        return False, "🔒 Free Plan-এ মেইল সেভ করা লক। 7-Day Trial বা Premium Plan নিন।"
+        return False, "🔒 **Free Plan-এ মেইল সেভ করা লক।**\n7-Day Trial শুরু করুন অথবা 15 / 30 দিনের Premium Plan নিন।"
     if plan == "pro_30":
         return True, ""
 
@@ -470,16 +517,16 @@ def can_save_mail(user_id: int, provider: str) -> tuple[bool, str]:
 
     if plan == "trial_7":
         if provider == "gmail" and gm_count >= 3:
-            return False, "⚠️ 7-Day Trial-এ সর্বোচ্চ ৩টি Gmail সেভ করা যায়। ১৫ বা ৩০ দিনের প্ল্যান নিন।"
+            return False, "⚠️ **7-Day Trial লিমিট পূর্ণ:** সর্বোচ্চ ৩টি Gmail সেভ করা যায়। ১৫ বা ৩০ দিনের প্ল্যান নিন।"
         if provider != "gmail" and hm_count >= 10:
-            return False, "⚠️ 7-Day Trial-এ সর্বোচ্চ ১০টি Hotmail/Outlook সেভ করা যায়। ১৫ বা ৩০ দিনের প্ল্যান নিন।"
+            return False, "⚠️ **7-Day Trial লিমিট পূর্ণ:** সর্বোচ্চ ১০টি Hotmail/Outlook সেভ করা যায়। ১৫ বা ৩০ দিনের প্ল্যান নিন।"
         return True, ""
 
     if plan == "pro_15":
         if provider == "gmail" and gm_count >= 10:
-            return False, "⚠️ 15-Day Plan-এ সর্বোচ্চ ১০টি Gmail সেভ করা যায়। ৩০ দিনের Unlimited প্ল্যান নিন।"
+            return False, "⚠️ **15-Day Plan লিমিট পূর্ণ:** সর্বোচ্চ ১০টি Gmail সেভ করা যায়। ৩০ দিনের Unlimited প্ল্যান নিন।"
         if provider != "gmail" and hm_count >= 20:
-            return False, "⚠️ 15-Day Plan-এ সর্বোচ্চ ২০টি Hotmail/Outlook সেভ করা যায়। ৩০ দিনের Unlimited প্ল্যান নিন।"
+            return False, "⚠️ **15-Day Plan লিমিট পূর্ণ:** সর্বোচ্চ ২০টি Hotmail/Outlook সেভ করা যায়। ৩০ দিনের Unlimited প্ল্যান নিন।"
         return True, ""
 
     return False, "🔒 মেইল সেভ করতে প্ল্যান সক্রিয় করুন।"
@@ -825,7 +872,7 @@ def build_bottom_reply_keyboard() -> ReplyKeyboardMarkup:
             ],
             [
                 KeyboardButton("📜 Commands / Help"),
-                KeyboardButton("📞 Support"),
+                KeyboardButton("🆘 Help Line"),
             ],
         ],
         resize_keyboard=True,
@@ -836,11 +883,11 @@ def build_bottom_reply_keyboard() -> ReplyKeyboardMarkup:
 def build_locked_upgrade_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("🎁 7-Day Free Trial", callback_data="start_trial_7"),
+            InlineKeyboardButton("🎁 7-Day Trial", callback_data="start_trial_7"),
             InlineKeyboardButton("💎 Buy Premium", callback_data="open_plans"),
         ],
         [
-            InlineKeyboardButton("🏠 Main Menu", callback_data="back_start"),
+            InlineKeyboardButton("🆘 Help Line", callback_data="menu_support"),
         ],
     ])
 
@@ -849,10 +896,12 @@ def build_plans_keyboard(user_id: int) -> InlineKeyboardMarkup:
     plan_info = get_effective_plan(user_id)
     rows = []
     if plan_info["plan"] == "free" and not plan_info.get("trial_used"):
-        rows.append([InlineKeyboardButton("🎁 Start 7-Day Free Trial (Auto)", callback_data="start_trial_7")])
-    rows.append([InlineKeyboardButton("⭐ 15-Day Plan", callback_data="choose_plan_pro_15")])
-    rows.append([InlineKeyboardButton("👑 30-Day Unlimited Plan", callback_data="choose_plan_pro_30")])
-    rows.append([InlineKeyboardButton("🏠 Main Menu", callback_data="back_start")])
+        rows.append([InlineKeyboardButton("🎁 7-Day Trial (Auto)", callback_data="start_trial_7")])
+    rows.append([
+        InlineKeyboardButton(f"⭐ 15-Day (${PRICE_15_DAYS:.2f})", callback_data="choose_plan_pro_15"),
+        InlineKeyboardButton(f"👑 30-Day (${PRICE_30_DAYS:.2f})", callback_data="choose_plan_pro_30"),
+    ])
+    rows.append([InlineKeyboardButton("🆘 Help Line", callback_data="menu_support")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -881,15 +930,17 @@ def build_invoice_approval_keyboard(inv_id: str) -> InlineKeyboardMarkup:
     ])
 
 
-def build_hotmail_hub_keyboard() -> InlineKeyboardMarkup:
+def build_hotmail_hub_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    bulk_label = "📦 Bulk Mail" if is_section_unlocked(user_id, "bulk") else "🔒 Bulk Mail"
+    single_label = "✉️ Single Mail" if is_section_unlocked(user_id, "single") else "🔒 Single Mail"
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("📦 Bulk Mail", callback_data="sec_bulk"),
-            InlineKeyboardButton("✉️ Single Mail", callback_data="sec_single"),
+            InlineKeyboardButton(bulk_label, callback_data="sec_bulk"),
+            InlineKeyboardButton(single_label, callback_data="sec_single"),
         ],
         [
+            InlineKeyboardButton("⚡ One Time Use", callback_data="sec_onetime"),
             InlineKeyboardButton("💎 Plans & Trial", callback_data="open_plans"),
-            InlineKeyboardButton("🏠 Main Menu", callback_data="back_start"),
         ],
     ])
 
@@ -1004,16 +1055,17 @@ def format_support_note_text(user=None) -> str:
     name_disp = get_support_name_display(user)
     lines = [
         "╔══════════════════════════════╗",
-        "║       📞 SUPPORT CENTER      ║",
+        "║       🆘 PREMIUM HELP LINE     ║",
         "╚══════════════════════════════╝",
-        f"• **Username:** `{uname_disp}`",
+        f"• **Bot:** **{BOT_NAME}**",
+        f"• **Admin / Contact:** `{uname_disp}`",
         f"• **Name:** **{name_disp}**",
     ]
     if SUPPORT_PHONE:
         lines.append(f"• **Phone:** `{SUPPORT_PHONE}`")
     lines.extend([
         "──────────────────────────────",
-        "**কোনো প্রয়োজন বা দরকার হলে এখানে নক দিন।**",
+        "**পেমেন্ট, সাবস্ক্রিপশন বা যেকোনো প্রয়োজনে সরাসরি যোগাযোগ করুন।**",
     ])
     return "\n".join(lines)
 
@@ -1024,7 +1076,9 @@ def format_user_commands_help_card(user=None) -> str:
         "╔══════════════════════════════╗\n"
         "║     📜 COMMANDS & GUIDE      ║\n"
         "╚══════════════════════════════╝\n"
-        f"• **Support:** `{uname_disp}`\n"
+        f"• **Bot:** **{BOT_NAME}**\n"
+        f"• **Help Line:** `{uname_disp}`\n"
+        f"• **USD Rate:** `1 USD = {USD_RATE:g} BDT`\n"
         "──────────────────────────────\n"
         "• `/start` — মেইন মেনু চালু করে\n"
         "• `/plans` — Free, 7-Day Trial ও Premium প্ল্যান দেখায়\n"
@@ -1035,16 +1089,11 @@ def format_user_commands_help_card(user=None) -> str:
         "• `/del <user>` — সেভ মেইল ডিলিট করে\n"
         "• `/check` — সেভ মেইল সচল কি না চেক করে\n"
         "──────────────────────────────\n"
-        "**পেমেন্ট ও প্ল্যান ফরম্যাট:**\n"
-        "• Hotmail/Outlook: `mail@outlook.com|refresh_token|client_id`\n"
-        "• Gmail: `user@gmail.com|app_password`\n"
-        "• পেমেন্ট মাধ্যম: **Binance UID**, **Telegram Stars**, **bKash**, **Nagad**\n"
-        "──────────────────────────────\n"
         "**কোনো প্রয়োজন বা দরকার হলে এখানে নক দিন।**"
     )
 
 
-def format_main_menu_card(user_id: int, total: int, title: str = "🛡️ MAIL GUARD BOT", user=None) -> str:
+def format_main_menu_card(user_id: int, total: int, title: str = "👑 MAIL GUARD PRO", user=None) -> str:
     uname_disp = get_support_user_display(user)
     plan_info = get_effective_plan(user_id)
     plan_badge = plan_info["label"]
@@ -1058,39 +1107,47 @@ def format_main_menu_card(user_id: int, total: int, title: str = "🛡️ MAIL G
         "╔══════════════════════════════╗\n"
         f"║  {title:<27}║\n"
         "╚══════════════════════════════╝\n"
+        f"• **Bot Name:** **{BOT_NAME}**\n"
         f"• **Active Plan:** `{plan_badge}`\n"
-        f"• **Support:** `{uname_disp}`\n"
+        f"• **Help Line:** `{uname_disp}`\n"
+        f"• **USD Rate:** `1$ = {USD_RATE:g} ৳`\n"
         f"• **Saved Mails:** **{total}** টি\n"
         "──────────────────────────────\n"
         "• **Hotmail/Outlook:** `mail|refresh_token|client_id`\n"
         "• **Gmail:** `user@gmail.com|app_password`\n"
-        "• **Payment:** `Binance UID` • `Stars` • `bKash` • `Nagad`\n"
-        "──────────────────────────────\n"
+        "• **15-Day / 30-Day:** `${PRICE_15_DAYS:.2f}` / `${PRICE_30_DAYS:.2f}`\n".replace(
+            "${PRICE_15_DAYS:.2f}", f"${PRICE_15_DAYS:.2f}"
+        ).replace("${PRICE_30_DAYS:.2f}", f"${PRICE_30_DAYS:.2f}")
+        + "──────────────────────────────\n"
         "**কোনো প্রয়োজন বা দরকার হলে এখানে নক দিন।**"
     )
 
 
 def format_plans_overview_card(user_id: int) -> str:
     plan_info = get_effective_plan(user_id)
+    bdt_15 = get_plan_bdt_price("pro_15")
+    bdt_30 = get_plan_bdt_price("pro_30")
     return (
         "╔══════════════════════════════╗\n"
-        "║      💎 PLANS & PRICING      ║\n"
+        "║     💎 SUBSCRIPTION PLANS    ║\n"
         "╚══════════════════════════════╝\n"
-        f"• **বর্তমান প্ল্যান:** `{plan_info['label']}`\n"
+        f"• **Bot:** **{BOT_NAME}**\n"
+        f"• **Current Plan:** `{plan_info['label']}`\n"
+        f"• **Dollar Rate:** `1 USD = {USD_RATE:g} BDT`\n"
         "──────────────────────────────\n"
-        "**১. Free Plan (ফ্রি):**\n"
-        "• ফ্রি অনুমোদিত সেকশন ব্যবহারযোগ্য; বাকি সেকশন লক।\n"
+        "**১. Free Plan:**\n"
+        "• ফ্রি নির্ধারিত সেকশন ব্যবহারযোগ্য; বাকি সেকশন লক।\n"
         "**২. 7-Day Trial (অটো ৭ দিন):**\n"
         "• ১০টি Hotmail/Outlook + ৩টি Gmail সেভ\n"
         "• One Time OTP আনলিমিটেড • ৬ষ্ঠ দিনে নোটিশ\n"
         "• ৭ দিন পর প্রিমিয়াম না নিলে সেভ মেইল অটো রিমুভ\n"
-        "**৩. 15-Day Plan (১৫ দিন):**\n"
+        f"**৩. 15-Day Plan (`${PRICE_15_DAYS:.2f}` / `{bdt_15:g} ৳`):**\n"
         "• ২০টি Hotmail/Outlook + ১০টি Gmail সেভ\n"
         "• ১০টি Gmail থেকে OTP + Hotmail One Time OTP আনলিমিটেড\n"
-        "**৪. 30-Day Unlimited Plan (৩০ দিন):**\n"
+        f"**৪. 30-Day Plan (`${PRICE_30_DAYS:.2f}` / `{bdt_30:g} ৳`):**\n"
         "• সবকিছু আনলিমিটেড\n"
         "──────────────────────────────\n"
-        "**পেমেন্ট:** `Binance UID`, `Telegram Stars`, `bKash`, `Nagad`"
+        "**পেমেন্ট:** `Binance UID` • `Telegram Stars` • `bKash` • `Nagad`"
     )
 
 
@@ -1100,18 +1157,21 @@ def format_locked_card(section_name: str, user_id: int) -> str:
         "╔══════════════════════════════╗\n"
         "║       🔒 SECTION LOCKED      ║\n"
         "╚══════════════════════════════╝\n"
-        f"• **সেকশন:** `{section_name}`\n"
-        f"• **বর্তমান প্ল্যান:** `{plan_info['label']}`\n"
+        f"• **Bot:** **{BOT_NAME}**\n"
+        f"• **Section:** `{section_name}`\n"
+        f"• **Current Plan:** `{plan_info['label']}`\n"
         "──────────────────────────────\n"
-        "এই সেকশনটি খুলতে **7-Day Free Trial** শুরু করুন অথবা **15 / 30 দিনের Premium Plan** নিন।"
+        "এই সেকশনটি খুলতে **7-Day Trial** নিন অথবা **15 / 30 দিনের Premium Plan** সাবস্ক্রাইব করুন।"
     )
 
 
-def format_hotmail_hub_card(total_hotmail: int) -> str:
+def format_hotmail_hub_card(total_hotmail: int, user_id: int) -> str:
+    plan_info = get_effective_plan(user_id)
     return (
         "╔══════════════════════════════╗\n"
         "║     📧 HOTMAIL / OUTLOOK     ║\n"
         "╚══════════════════════════════╝\n"
+        f"• **Plan:** `{plan_info['label']}`\n"
         f"• **Saved Mail:** **{total_hotmail}** টি\n"
         "──────────────────────────────\n"
         "• **Bulk Mail:** একসাথে অনেক মেইল দিয়ে OTP দেখুন\n"
@@ -1256,6 +1316,69 @@ def format_check_all_card(mails: list) -> str:
     return "\n".join(lines)
 
 
+def format_payment_instructions(method_code: str, plan_key: str) -> tuple[str, str]:
+    usd_amt = get_plan_usd_price(plan_key)
+    bdt_amt = get_plan_bdt_price(plan_key)
+    plan_label = "15-Day Plan" if plan_key == "pro_15" else "30-Day Unlimited Plan"
+
+    if method_code == "bkash":
+        acc_line = f"`{BKASH_NUMBER}`" if BKASH_NUMBER else "`সেট করা নেই (BKASH_NUMBER)`"
+        msg = (
+            "╔══════════════════════════════╗\n"
+            "║       💖 BKASH PAYMENT       ║\n"
+            "╚══════════════════════════════╝\n"
+            f"• **Bot:** **{BOT_NAME}**\n"
+            f"• **Plan:** **{plan_label}**\n"
+            f"• **Amount:** **`${usd_amt:.2f}`** (`{bdt_amt:g} ৳` @ `{USD_RATE:g} ৳/$`)\n"
+            f"• **bKash Number:** {acc_line}\n"
+            "──────────────────────────────\n"
+            "পেমেন্ট করে **Transaction ID (TrxID)** এবং **Screenshot** পাঠান।"
+        )
+        return "bKash", msg
+
+    if method_code == "nagad":
+        acc_line = f"`{NAGAD_NUMBER}`" if NAGAD_NUMBER else "`সেট করা নেই (NAGAD_NUMBER)`"
+        msg = (
+            "╔══════════════════════════════╗\n"
+            "║       🧡 NAGAD PAYMENT       ║\n"
+            "╚══════════════════════════════╝\n"
+            f"• **Bot:** **{BOT_NAME}**\n"
+            f"• **Plan:** **{plan_label}**\n"
+            f"• **Amount:** **`${usd_amt:.2f}`** (`{bdt_amt:g} ৳` @ `{USD_RATE:g} ৳/$`)\n"
+            f"• **Nagad Number:** {acc_line}\n"
+            "──────────────────────────────\n"
+            "পেমেন্ট করে **Transaction ID (TrxID)** এবং **Screenshot** পাঠান।"
+        )
+        return "Nagad", msg
+
+    if method_code == "binance":
+        acc_line = f"`{BINANCE_UID}`" if BINANCE_UID else "`সেট করা নেই (BINANCE_UID)`"
+        msg = (
+            "╔══════════════════════════════╗\n"
+            "║      🟡 BINANCE PAYMENT      ║\n"
+            "╚══════════════════════════════╝\n"
+            f"• **Bot:** **{BOT_NAME}**\n"
+            f"• **Plan:** **{plan_label}**\n"
+            f"• **Amount:** **`${usd_amt:.2f}`** (`{bdt_amt:g} ৳` @ `{USD_RATE:g} ৳/$`)\n"
+            f"• **Binance UID:** {acc_line}\n"
+            "──────────────────────────────\n"
+            "পেমেন্ট করে **Binance Order/TrxID** এবং **Screenshot** পাঠান।"
+        )
+        return "Binance UID", msg
+
+    msg = (
+        "╔══════════════════════════════╗\n"
+        "║     ⭐ TELEGRAM STARS PAY    ║\n"
+        "╚══════════════════════════════╝\n"
+        f"• **Bot:** **{BOT_NAME}**\n"
+        f"• **Plan:** **{plan_label}**\n"
+        f"• **Amount:** **`${usd_amt:.2f}`** (`{bdt_amt:g} ৳` @ `{USD_RATE:g} ৳/$`)\n"
+        "──────────────────────────────\n"
+        "Stars পেমেন্টের **TrxID / রেফারেন্স** এবং **Screenshot** পাঠান (ইনভয়েসে যাবে)।"
+    )
+    return "Telegram Stars", msg
+
+
 async def send_support_contact(target_message, user=None):
     uname_disp = get_support_user_display(user)
     first_name = get_support_name_display(user).split()[0] if get_support_name_display(user) else "Support"
@@ -1346,16 +1469,30 @@ async def send_plans_menu(target_message, user_id: int):
 
 
 async def send_hotmail_hub(target_message, uid: int):
+    if not is_section_unlocked(uid, "hotmail_hub"):
+        await target_message.reply_text(
+            format_locked_card("Hotmail / Outlook", uid),
+            reply_markup=build_locked_upgrade_keyboard(),
+            parse_mode="Markdown",
+        )
+        return
     active_section[uid] = "hotmail_hub"
     hotmail_mails = get_hotmail_saved_mails()
     await target_message.reply_text(
-        format_hotmail_hub_card(len(hotmail_mails)),
-        reply_markup=build_hotmail_hub_keyboard(),
+        format_hotmail_hub_card(len(hotmail_mails), uid),
+        reply_markup=build_hotmail_hub_keyboard(uid),
         parse_mode="Markdown",
     )
 
 
 async def send_gmail_section(target_message, uid: int):
+    if not is_section_unlocked(uid, "gmail"):
+        await target_message.reply_text(
+            format_locked_card("Gmail", uid),
+            reply_markup=build_locked_upgrade_keyboard(),
+            parse_mode="Markdown",
+        )
+        return
     active_section[uid] = "gmail"
     gmail_mails = get_gmail_saved_mails()
     kb = build_saved_list_keyboard(gmail_mails)
@@ -1367,6 +1504,13 @@ async def send_gmail_section(target_message, uid: int):
 
 
 async def send_single_mail_section(target_message, uid: int):
+    if not is_section_unlocked(uid, "single"):
+        await target_message.reply_text(
+            format_locked_card("Single Mail", uid),
+            reply_markup=build_locked_upgrade_keyboard(),
+            parse_mode="Markdown",
+        )
+        return
     active_section[uid] = "single"
     hotmail_mails = get_hotmail_saved_mails()
     await target_message.reply_text(
@@ -1386,6 +1530,13 @@ async def send_onetime_section(target_message, uid: int):
 
 
 async def send_bulk_section(target_message, uid: int):
+    if not is_section_unlocked(uid, "bulk"):
+        await target_message.reply_text(
+            format_locked_card("Bulk Mail", uid),
+            reply_markup=build_locked_upgrade_keyboard(),
+            parse_mode="Markdown",
+        )
+        return
     active_section[uid] = "bulk"
     await target_message.reply_text(
         format_bulk_section_card(),
@@ -1468,9 +1619,9 @@ async def open_saved_account_by_username(target_message, uid: int, username: str
     message_to_rec_id[card_msg.message_id] = rec_id
 
 
-async def show_main_menu(target_message, uid: int, title: str = "🛡️ MAIL GUARD BOT", user=None):
+async def show_main_menu(target_message, uid: int, title: str = "👑 MAIL GUARD PRO", user=None):
     active_section.pop(uid, None)
-    total = len(get_all_saved_mails())
+    total = len(get_all_saved_mails(owner_id=uid))
     await target_message.reply_text(
         format_main_menu_card(uid, total, title=title, user=user),
         reply_markup=build_bottom_reply_keyboard(),
@@ -1489,16 +1640,20 @@ async def dispatch_invoice_to_channel(bot, inv_data: dict, photo_file_id: str | 
     plan_label = inv_data["plan_label"]
     method_label = inv_data["method_label"]
     proof_text = inv_data["proof_text"]
+    usd_amt = inv_data["usd_amount"]
+    bdt_amt = inv_data["bdt_amount"]
 
     caption = (
         "╔══════════════════════════════╗\n"
         "║      🧾 NEW PAYMENT INVOICE    ║\n"
         "╚══════════════════════════════╝\n"
+        f"• **Bot:** **{BOT_NAME}**\n"
         f"• **Invoice ID:** `{inv_id}`\n"
         f"• **User:** {user_mention} (`{user_id}`)\n"
-        f"• **Plan:** **{plan_label}**\n"
+        f"• **Subscription:** **{plan_label}**\n"
         f"• **Method:** **{method_label}**\n"
-        f"• **Proof / TrxID:** `{proof_text}`\n"
+        f"• **Amount:** **`${usd_amt:.2f}`** (`{bdt_amt:g} ৳` @ `{USD_RATE:g} ৳/$`)\n"
+        f"• **TrxID / Proof:** `{proof_text}`\n"
         "──────────────────────────────\n"
         "নিচের বাটন থেকে **Approve** বা **Reject** করুন।"
     )
@@ -1610,7 +1765,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown",
         )
         return
-    await show_main_menu(update.message, uid, title="🛡️ MAIL GUARD BOT", user=update.effective_user)
+    await show_main_menu(update.message, uid, title="👑 MAIL GUARD PRO", user=update.effective_user)
 
 
 async def cmd_plans(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1628,7 +1783,7 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
         return
 
-    mails = get_all_saved_mails()
+    mails = get_all_saved_mails(owner_id=uid)
     gmail_count = len(get_gmail_saved_mails(mails))
     hotmail_count = len(get_hotmail_saved_mails(mails))
     plan_info = get_effective_plan(uid)
@@ -1638,12 +1793,14 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "╔══════════════════════════════╗\n"
         "║         📊 BOT STATS         ║\n"
         "╚══════════════════════════════╝\n"
+        f"• **Bot:** **{BOT_NAME}**\n"
         f"• **Your Plan:** `{plan_info['label']}`\n"
+        f"• **USD Rate:** `1$ = {USD_RATE:g} ৳`\n"
         f"• **Storage:** `{db_mode}`\n"
         f"• **Total Saved:** **{len(mails)}** টি\n"
         f"• **Hotmail/Outlook:** **{hotmail_count}** টি\n"
         f"• **Gmail:** **{gmail_count}** টি\n"
-        f"• **Invoice Channel:** `{'Configured' if INVOICE_CHANNEL_ID else 'Not Set'}`",
+        f"• **Invoice Channel:** `{'Active' if INVOICE_CHANNEL_ID else 'Not Set'}`",
         reply_markup=build_bottom_reply_keyboard(),
         parse_mode="Markdown",
     )
@@ -1724,6 +1881,13 @@ async def cmd_saved(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await check_and_enforce_trial_lifecycle(context.bot, uid)
     if not is_authorized(uid):
         await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
+        return
+    if not is_section_unlocked(uid, "saved"):
+        await update.message.reply_text(
+            format_locked_card("Saved Accounts", uid),
+            reply_markup=build_locked_upgrade_keyboard(),
+            parse_mode="Markdown",
+        )
         return
 
     mails = get_all_saved_mails(owner_id=uid)
@@ -1946,7 +2110,8 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await context.bot.send_message(
                     chat_id=target_uid,
                     text=(
-                        "🎉 **আপনার পেমেন্ট অ্যাপ্রুভ হয়েছে!**\n"
+                        "🎉 **আপনার সাবস্ক্রিপশন অ্যাপ্রুভ হয়েছে!**\n"
+                        f"• **Bot:** **{BOT_NAME}**\n"
                         f"• **Plan:** **{inv['plan_label']}**\n"
                         f"• **Method:** **{inv['method_label']}**\n"
                         f"• **মেয়াদ:** **{days} দিন** সক্রিয় করা হয়েছে।"
@@ -1964,8 +2129,9 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     chat_id=target_uid,
                     text=(
                         "❌ **আপনার পেমেন্ট ইনভয়েস রিজেক্ট করা হয়েছে।**\n"
+                        f"• **Bot:** **{BOT_NAME}**\n"
                         f"• **Invoice ID:** `{inv_id}`\n"
-                        "সঠিক তথ্য/স্ক্রিনশট দিয়ে আবার চেষ্টা করুন অথবা Support-এ যোগাযোগ করুন।"
+                        "সঠিক তথ্য/স্ক্রিনশট দিয়ে আবার চেষ্টা করুন অথবা Help Line-এ যোগাযোগ করুন।"
                     ),
                     reply_markup=build_plans_keyboard(target_uid),
                     parse_mode="Markdown",
@@ -1977,9 +2143,10 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "╔══════════════════════════════╗\n"
             "║        🧾 INVOICE STATUS       ║\n"
             "╚══════════════════════════════╝\n"
+            f"• **Bot:** **{BOT_NAME}**\n"
             f"• **Invoice ID:** `{inv_id}`\n"
             f"• **User:** {inv['user_mention']} (`{target_uid}`)\n"
-            f"• **Plan:** **{inv['plan_label']}**\n"
+            f"• **Subscription:** **{inv['plan_label']}**\n"
             f"• **Method:** **{inv['method_label']}**\n"
             f"• **Status:** {status_badge}"
         )
@@ -2029,8 +2196,11 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data in ("choose_plan_pro_15", "choose_plan_pro_30"):
         plan_key = data.replace("choose_plan_", "", 1)
         plan_title = "15-Day Plan" if plan_key == "pro_15" else "30-Day Unlimited Plan"
+        usd_amt = get_plan_usd_price(plan_key)
+        bdt_amt = get_plan_bdt_price(plan_key)
         await query.message.reply_text(
-            f"💎 **{plan_title}** নেওয়ার জন্য পেমেন্ট মেথড বেছে নিন:",
+            f"💎 **{plan_title}** (`${usd_amt:.2f}` / `{bdt_amt:g} ৳` @ `{USD_RATE:g} ৳/$`)\n"
+            "পেমেন্ট মেথড বেছে নিন:",
             reply_markup=build_payment_methods_keyboard(plan_key),
             parse_mode="Markdown",
         )
@@ -2039,13 +2209,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parts = data.split("_", 2)
         method_code = parts[1] if len(parts) > 1 else "bkash"
         plan_key = parts[2] if len(parts) > 2 else "pro_15"
-        method_map = {
-            "binance": ("Binance UID", "আপনার **Binance UID / TrxID** এবং **Payment Screenshot** পাঠান:"),
-            "stars": ("Telegram Stars", "আপনার **Telegram Stars পেমেন্টের TrxID / নোট / Screenshot** পাঠান (ইনভয়েসে যাবে):"),
-            "bkash": ("bKash", "আপনার **bKash Transaction ID (TrxID)** এবং **Payment Screenshot** পাঠান:"),
-            "nagad": ("Nagad", "আপনার **Nagad Transaction ID (TrxID)** এবং **Payment Screenshot** পাঠান:"),
-        }
-        method_label, prompt_txt = method_map.get(method_code, ("Payment", "আপনার **TrxID** এবং **Screenshot** পাঠান:"))
+        method_label, prompt_txt = format_payment_instructions(method_code, plan_key)
         plan_label = "15-Day Plan" if plan_key == "pro_15" else "30-Day Unlimited Plan"
 
         awaiting_payment_proof[uid] = {
@@ -2053,13 +2217,10 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "plan_label": plan_label,
             "method_code": method_code,
             "method_label": method_label,
+            "usd_amount": get_plan_usd_price(plan_key),
+            "bdt_amount": get_plan_bdt_price(plan_key),
         }
-        await query.message.reply_text(
-            f"🧾 **{plan_label}** — **{method_label}**\n"
-            f"{prompt_txt}\n\n"
-            "_(টেক্সটে TrxID অথবা ছবিতে Screenshot—উভয়ই বা যেকোনোটি পাঠাতে পারেন।)_",
-            parse_mode="Markdown",
-        )
+        await query.message.reply_text(prompt_txt, parse_mode="Markdown")
 
     elif data == "sec_hotmail":
         await send_hotmail_hub(query.message, uid)
@@ -2077,9 +2238,16 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_bulk_section(query.message, uid)
 
     elif data == "back_start":
-        await show_main_menu(query.message, uid, title="🏠 MAIN MENU", user=query.from_user)
+        await show_main_menu(query.message, uid, title="👑 MAIL GUARD PRO", user=query.from_user)
 
     elif data == "menu_saved":
+        if not is_section_unlocked(uid, "saved"):
+            await query.message.reply_text(
+                format_locked_card("Saved Accounts", uid),
+                reply_markup=build_locked_upgrade_keyboard(),
+                parse_mode="Markdown",
+            )
+            return
         mails = get_all_saved_mails(owner_id=uid)
         await query.message.reply_text(
             format_saved_summary_text(mails),
@@ -2209,6 +2377,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "plan_key": pay_ctx["plan_key"],
             "plan_label": pay_ctx["plan_label"],
             "method_label": pay_ctx["method_label"],
+            "usd_amount": pay_ctx["usd_amount"],
+            "bdt_amount": pay_ctx["bdt_amount"],
             "proof_text": proof_val,
         }
         pending_invoices[inv_id] = inv_record
@@ -2226,7 +2396,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         else:
             await update.message.reply_text(
-                "⚠️ ইনভয়েস চ্যানেলে পাঠানো যায়নি। চ্যানেল আইডি ও বটের অ্যাডমিন পারমিশন যাচাই করুন।",
+                "⚠️ ইনভয়েস চ্যানেলে পাঠানো যায়নি। `INVOICE_CHANNEL_ID` ও বটের অ্যাডমিন পারমিশন যাচাই করুন।",
                 reply_markup=build_bottom_reply_keyboard(),
                 parse_mode="Markdown",
             )
@@ -2335,16 +2505,31 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text in ("📜 Commands / Help", "📜 Commands"):
         await cmd_commands_help(update, context)
         return
-    if text == "📞 Support":
+    if text in ("🆘 Help Line", "📞 Support"):
         await send_support_contact(update.message, user=update.effective_user)
         return
 
     sec = active_section.get(uid)
     if sec == "bulk":
+        if not is_section_unlocked(uid, "bulk"):
+            await update.message.reply_text(
+                format_locked_card("Bulk Mail", uid),
+                reply_markup=build_locked_upgrade_keyboard(),
+                parse_mode="Markdown",
+            )
+            return
         await process_bulk_input(update, uid, text)
         return
 
     is_onetime = sec == "onetime"
+    if not is_onetime and sec == "gmail" and not is_section_unlocked(uid, "gmail"):
+        await update.message.reply_text(
+            format_locked_card("Gmail", uid),
+            reply_markup=build_locked_upgrade_keyboard(),
+            parse_mode="Markdown",
+        )
+        return
+
     sep = "|" if "|" in text else (":" if ":" in text else "|")
     email_addr = text.split(sep)[0].strip()
     prov = detect_provider_from_line(text, "gmail" if sec == "gmail" else None)
