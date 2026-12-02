@@ -100,6 +100,8 @@ USERS_FILE = DATA_DIR / "access_users.json"
 PENDING_FILE = DATA_DIR / "pending_items.json"
 SUBS_FILE = DATA_DIR / "subscriptions.json"
 USER_DATA_ROOT = DATA_DIR / "users"
+# Backward-compatible export for external scripts (per-user files live under USER_DATA_ROOT/<uid>/saved_mails.json)
+SAVED_FILE = USER_DATA_ROOT / "_shared_legacy_unused.json"
 
 awaiting_username = {}
 awaiting_edit_username = {}
@@ -1114,12 +1116,6 @@ def format_support_note_text(user=None) -> str:
         "**পেমেন্ট, সাবস্ক্রিপশন বা যেকোনো প্রয়োজনে সরাসরি যোগাযোগ করুন।**",
     ])
     return "\n".join(lines)
-
-
-# Admin Commands Reference (for Admin / About):
-# /add <user_id...>   -> ইউজার অ্যাক্সেস যুক্ত করে
-# /remove <user_id...>-> ইউজার অ্যাক্সেস রিমুভ করে
-# /users              -> অনুমোদিত ইউজার লিস্ট দেখায়
 
 
 def format_commands_help_card(user=None, is_admin: bool = False) -> str:
