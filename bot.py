@@ -105,6 +105,14 @@ def save_json(path: Path, data):
     tmp_path.replace(path)
 
 
+def get_account_provider(item: dict | None = None) -> str:
+    if isinstance(item, dict):
+        prov = str(item.get("provider") or "").lower().strip()
+        if prov:
+            return prov
+    return "hotmail"
+
+
 def get_all_saved_mails() -> list:
     col = get_mails_collection()
     if col is not None:
