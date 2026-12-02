@@ -8,16 +8,6 @@ import os
 import re
 import urllib.error
 import urllib.parse
-import base64
-import email
-import html
-import imaplib
-import json
-import logging
-import os
-import re
-import urllib.error
-import urllib.parse
 import urllib.request
 from pathlib import Path
 from pymongo import MongoClient
@@ -857,19 +847,19 @@ def format_gmail_login_card(login_link: str, is_auth_server: bool = True) -> str
             "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
             "┃   🔗 GMAIL LOGIN LINK ┃\n"
             "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
-            "১. নিচের লিংকে গিয়ে Google লগইন করুন।\n"
+            "১. নিচের লিংকে ক্লিক করে Google লগইন করুন।\n"
             "২. অনুমতি দিলে সেভ হয়ে যাবে।\n"
             "────────────────────────\n"
-            f"🔗 `{login_link}`"
+            f"🌐 [এখানে ক্লিক করে লগইন করুন]({login_link})"
         )
     return (
         "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
         "┃   🔗 GOOGLE OAUTH LINK ┃\n"
         "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
-        "১. নিচের লিংকে গিয়ে অনুমতি দিন।\n"
+        "১. নিচের লিংকে ক্লিক করে অনুমতি দিন।\n"
         "২. রিডাইরেক্ট লিংক বা `code=` পাঠান।\n"
         "────────────────────────\n"
-        f"🔗 `{login_link}`"
+        f"🌐 [এখানে ক্লিক করে অনুমতি দিন]({login_link})"
     )
 
 
@@ -1279,8 +1269,12 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "gmail_auth_link":
         if AUTH_SERVER_URL:
             login_link = f"{AUTH_SERVER_URL}/login?uid={uid}"
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🌐 Open Login Link", url=login_link)]
+            ])
             await query.message.reply_text(
                 format_gmail_login_card(login_link, is_auth_server=True),
+                reply_markup=kb,
                 disable_web_page_preview=True,
                 parse_mode="Markdown",
             )
@@ -1293,8 +1287,12 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         awaiting_gmail_auth.add(uid)
         auth_url = build_google_auth_url()
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🌐 Open Google Auth", url=auth_url)]
+        ])
         await query.message.reply_text(
             format_gmail_login_card(auth_url, is_auth_server=False),
+            reply_markup=kb,
             disable_web_page_preview=True,
             parse_mode="Markdown",
         )
