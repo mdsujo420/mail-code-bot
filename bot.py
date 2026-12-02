@@ -10,8 +10,26 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+import base64
+import email
+import html
+import imaplib
+import json
+import logging
+import os
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
 from pymongo import MongoClient
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -30,6 +48,11 @@ logger = logging.getLogger("mail_bot")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_ID_RAW = os.environ.get("ADMIN_ID", "0").strip()
 ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW.isdigit() else 0
+
+SUPPORT_USERNAME = os.environ.get("SUPPORT_USERNAME", "").strip().lstrip("@")
+SUPPORT_PHONE = os.environ.get("SUPPORT_PHONE", "").strip()
+SUPPORT_FIRST_NAME = os.environ.get("SUPPORT_FIRST_NAME", "Support").strip() or "Support"
+SUPPORT_LAST_NAME = os.environ.get("SUPPORT_LAST_NAME", "").strip()
 
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
 GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
@@ -696,7 +719,8 @@ def inspect_account_line(raw_line: str, provider_hint: str | None = None):
         _, addr, r_tok = (raw.split("|", 2) + ["", ""])[:3]
         return check_gmail_oauth_refresh(addr.strip(), r_tok.strip())
 
-    parts = [p.strip() for p in raw.split("|")]
+    sep = "|" if "|" in raw else (":" if ":" in raw else "|")
+    parts = [p.strip() for p in raw.split(sep)]
     email_addr = parts[0]
 
     if len(parts) == 3 and parts[1] and parts[2]:
@@ -709,6 +733,30 @@ def inspect_account_line(raw_line: str, provider_hint: str | None = None):
         return check_gmail_imap(email_addr, parts[1])
 
     return False, "ফরম্যাট অসম্পূর্ণ বা ভুল", [], "?"
+
+
+def build_bottom_reply_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [
+                KeyboardButton("📧 Hotmail / Outlook"),
+                KeyboardButton("✉️ Gmail"),
+            ],
+            [
+                KeyboardButton("💾 Saved Accounts"),
+                KeyboardButton("🔍 Check All"),
+            ],
+            [
+                KeyboardButton("📜 Commands / Help"),
+                KeyboardButton("📞 Support"),
+            ],
+            [
+                KeyboardButton("🏠 Main Menu"),
+            ],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
 
 
 def build_unsaved_mail_keyboard(rec_id: str) -> InlineKeyboardMarkup:
@@ -771,20 +819,93 @@ def build_start_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("💾 Saved Accounts", callback_data="menu_saved"),
             InlineKeyboardButton("🔍 Check All", callback_data="menu_check"),
         ],
+        [
+            InlineKeyboardButton("📜 Commands / Help", callback_data="menu_commands_help"),
+            InlineKeyboardButton("📞 Support", callback_data="menu_support"),
+        ],
     ])
 
 
-def format_main_menu_card(total: int, h_cnt: int, g_cnt: int, title: str = "🛡️ MAIL GUARD BOT") -> str:
+def get_support_user_display(user=None) -> str:
+    if SUPPORT_USERNAME:
+        return f"@{SUPPORT_USERNAME}"
+    if user and getattr(user, "username", None):
+        return f"@{user.username}"
+    return "সেট করা নেই"
+
+
+def get_support_name_display(user=None) -> str:
+    full_env = f"{SUPPORT_FIRST_NAME} {SUPPORT_LAST_NAME}".strip()
+    if full_env and full_env != "Support":
+        return full_env
+    if user:
+        full_u = f"{getattr(user, 'first_name', '') or ''} {getattr(user, 'last_name', '') or ''}".strip()
+        if full_u:
+            return full_u
+    return SUPPORT_FIRST_NAME
+
+
+def format_support_note_text(user=None) -> str:
+    uname_disp = get_support_user_display(user)
+    name_disp = get_support_name_display(user)
+    lines = [
+        "┏━━━━━━━━━━━━━━━━━━━━━━┓",
+        "┃     📞 SUPPORT INFO    ┃",
+        "┗━━━━━━━━━━━━━━━━━━━━━━┛",
+        f"• **Username:** `{uname_disp}`",
+        f"• **Name:** **{name_disp}**",
+    ]
+    if SUPPORT_PHONE:
+        lines.append(f"• **Phone:** `{SUPPORT_PHONE}`")
+    lines.extend([
+        "────────────────────────",
+        "**কোনো প্রয়োজন বা দরকার হলে এখানে নক দিন।**",
+    ])
+    return "\n".join(lines)
+
+
+def format_user_commands_help_card(user=None) -> str:
+    uname_disp = get_support_user_display(user)
+    return (
+        "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
+        "┃  📜 COMMANDS & HELP  ┃\n"
+        "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
+        f"• **Support Username:** `{uname_disp}`\n"
+        "────────────────────────\n"
+        "• `/start` — মেইন মেনু ও নিচের বাটন চালু করে\n"
+        "• `/commands` বা `/help` — কমান্ড ও হেল্প দেখায়\n"
+        "• `/saved` — সেভ করা সব মেইলের লিস্ট দেখায়\n"
+        "• `/code <user>` — সেভ মেইলের OTP আনে (`/code x1`)\n"
+        "• `/edituser <old> <new>` — ইউজারনেম বদলায় (`/edituser x1 x2`)\n"
+        "• `/del <user>` — সেভ করা মেইল ডিলিট করে (`/del x1`)\n"
+        "• `/check` — সেভ মেইলগুলো সচল কি না চেক করে\n"
+        "────────────────────────\n"
+        "**হেল্প গাইড:**\n"
+        "• Hotmail: `mail@outlook.com|refresh_token|client_id`\n"
+        "• Gmail: `mail@gmail.com|xxxx xxxx xxxx xxxx`\n"
+        "• OTP কার্ডে রিপ্লাই করলে কোড রিফ্রেশ হয়।\n"
+        "────────────────────────\n"
+        "**কোনো প্রয়োজন বা দরকার হলে এখানে নক দিন।**"
+    )
+
+
+def format_main_menu_card(total: int, h_cnt: int, g_cnt: int, title: str = "🛡️ MAIL GUARD BOT", user=None) -> str:
+    uname_disp = get_support_user_display(user)
     return (
         "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
         f"┃  {title:<20}┃\n"
         "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
-        f"• **Saved:** **{total}** (G:`{g_cnt}` | H:`{h_cnt}`)\n"
+        f"• **Username:** `{uname_disp}`\n"
+        f"• **Saved:** **{total}** টি (G:`{g_cnt}` | H:`{h_cnt}`)\n"
         "────────────────────────\n"
-        "• `/saved` — সেভ লিস্ট\n"
-        "• `/code <user>` — OTP কোড\n"
-        "• `/del <user>` — ডিলিট\n"
-        "• `/edituser <old> <new>` — এডিট"
+        "• **Hotmail/Outlook:** `email|token|client_id`\n"
+        "• **Gmail:** `mail@gmail.com|app_password`\n"
+        "────────────────────────\n"
+        "• `/commands` বা `/help` — কমান্ড ও হেল্প\n"
+        "• `/saved` — সেভ লিস্ট | `/code x1` — OTP\n"
+        "• `/edituser x1 x2` — এডিট | `/del x1` — ডিলিট\n"
+        "────────────────────────\n"
+        "**কোনো প্রয়োজন বা দরকার হলে এখানে নক দিন।**"
     )
 
 
@@ -801,7 +922,7 @@ def format_mail_card(email_addr: str, codes: list, platform: str, username: str 
         f"• **Code:** {code_val}\n"
         f"• **Platform:** **{plat_val}**\n"
         "────────────────────────\n"
-        "_নিচের বাটন থেকে অ্যাকশন নিন।_"
+        "_Save করতে `Save` বাটনে চাপুন, নতুন OTP দেখতে `Refresh` বা এই মেসেজে রিপ্লাই করুন।_"
     )
 
 
@@ -847,8 +968,8 @@ def format_gmail_login_card(login_link: str, is_auth_server: bool = True) -> str
             "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
             "┃   🔗 GMAIL LOGIN LINK ┃\n"
             "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
-            "১. নিচের লিংকে ক্লিক করে Google লগইন করুন।\n"
-            "২. অনুমতি দিলে সেভ হয়ে যাবে।\n"
+            "১. নিচের লিংকে ক্লিক করে Google অ্যাকাউন্ট লগইন করুন।\n"
+            "২. অনুমতি দিলে অ্যাকাউন্ট যুক্ত হয়ে যাবে।\n"
             "────────────────────────\n"
             f"🌐 [এখানে ক্লিক করে লগইন করুন]({login_link})"
         )
@@ -856,10 +977,42 @@ def format_gmail_login_card(login_link: str, is_auth_server: bool = True) -> str
         "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
         "┃   🔗 GOOGLE OAUTH LINK ┃\n"
         "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
-        "১. নিচের লিংকে ক্লিক করে অনুমতি দিন।\n"
-        "২. রিডাইরেক্ট লিংক বা `code=` পাঠান।\n"
+        "১. নিচের লিংকে ক্লিক করে Google অনুমতি দিন।\n"
+        "২. এরপর রিডাইরেক্ট লিংক বা `code=...` অংশটি বটে পাঠান।\n"
         "────────────────────────\n"
         f"🌐 [এখানে ক্লিক করে অনুমতি দিন]({login_link})"
+    )
+
+
+async def send_support_contact(target_message, user=None):
+    uname_disp = get_support_user_display(user)
+    first_name = get_support_name_display(user).split()[0] if get_support_name_display(user) else "Support"
+    last_name = SUPPORT_LAST_NAME or (
+        " ".join(get_support_name_display(user).split()[1:])
+        if len(get_support_name_display(user).split()) > 1
+        else ""
+    )
+
+    if SUPPORT_PHONE:
+        try:
+            await target_message.reply_contact(
+                phone_number=SUPPORT_PHONE,
+                first_name=first_name,
+                last_name=last_name or None,
+                reply_markup=build_bottom_reply_keyboard(),
+            )
+        except Exception as e:
+            logger.warning(f"Failed to send contact card: {e}")
+
+    kb_rows = []
+    if SUPPORT_USERNAME:
+        kb_rows.append([InlineKeyboardButton(f"💬 Message {uname_disp}", url=f"https://t.me/{SUPPORT_USERNAME}")])
+
+    await target_message.reply_text(
+        format_support_note_text(user),
+        reply_markup=InlineKeyboardMarkup(kb_rows) if kb_rows else build_bottom_reply_keyboard(),
+        disable_web_page_preview=True,
+        parse_mode="Markdown",
     )
 
 
@@ -886,10 +1039,15 @@ async def send_hotmail_section(target_message, uid: int):
         "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
         "┃  📧 HOTMAIL / OUTLOOK  ┃\n"
         "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
-        "• **নতুন:** `email|token|client_id`\n"
-        "• **সেভ করা:** বাটনে চাপুন।"
+        "• **নতুন মেইল দিতে:**\n"
+        "  `mail@outlook.com|refresh_token|client_id`\n"
+        "• **সেভ করা মেইলের OTP পেতে:** নিচের ইউজারনেম বাটনে চাপুন।"
     )
-    await target_message.reply_text(text, reply_markup=InlineKeyboardMarkup(buttons), parse_mode="Markdown")
+    await target_message.reply_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(buttons),
+        parse_mode="Markdown",
+    )
 
 
 async def send_gmail_section(target_message, uid: int):
@@ -918,9 +1076,17 @@ async def send_gmail_section(target_message, uid: int):
         "┃     ✉️ GMAIL SECTION    ┃\n"
         "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
         f"• **Saved Gmail:** **{len(gmail_items)}** টি\n"
-        "• নতুন Gmail যুক্ত করতে নিচে চাপুন।"
+        "────────────────────────\n"
+        "• **সহজ নিয়ম (App Password):**\n"
+        "  `mail@gmail.com|xxxx xxxx xxxx xxxx`\n"
+        "  (বা `mail@gmail.com:app_password`)\n"
+        "• **সেভ করা মেইলের OTP পেতে:** নিচের ইউজারনেম বাটনে চাপুন।"
     )
-    await target_message.reply_text(text, reply_markup=InlineKeyboardMarkup(buttons), parse_mode="Markdown")
+    await target_message.reply_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(buttons),
+        parse_mode="Markdown",
+    )
 
 
 def format_saved_summary_text(mails: list) -> str:
@@ -932,9 +1098,10 @@ def format_saved_summary_text(mails: list) -> str:
             "┃   📂 SAVED ACCOUNTS  ┃\n"
             "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
             f"• **Storage:** `{db_mode}`\n"
-            "• **Total:** **0** (G:`0` | H:`0`)\n"
+            "• **Total:** **0** টি (G:`0` | H:`0`)\n"
             "────────────────────────\n"
-            "কোনো মেইল সেভ করা নেই।"
+            "কোনো মেইল সেভ করা নেই।\n"
+            "নতুন মেইল পাঠিয়ে **Save** চেপে ইউজারনেম (যেমন: `x1`) দিন।"
         )
 
     lines = [
@@ -942,7 +1109,7 @@ def format_saved_summary_text(mails: list) -> str:
         "┃   📂 SAVED ACCOUNTS  ┃",
         "┗━━━━━━━━━━━━━━━━━━━━━━┛",
         f"• **Storage:** `{db_mode}`",
-        f"• **Total:** **{total}** (G:`{g_cnt}` | H:`{h_cnt}`)",
+        f"• **Total:** **{total}** টি (G:`{g_cnt}` | H:`{h_cnt}`)",
         "────────────────────────",
     ]
     for item in mails:
@@ -953,9 +1120,9 @@ def format_saved_summary_text(mails: list) -> str:
         lines.append(f"  └ ✉️ `{addr}`")
     lines.extend([
         "────────────────────────",
-        "• `/code <user>` — OTP কোড",
-        "• `/del <user>` — ডিলিট",
-        "• `/edituser <old> <new>`",
+        "• `/code <user>` — যেমন: `/code x1`",
+        "• `/del <user>` — যেমন: `/del x1`",
+        "• `/edituser <old> <new>` — `/edituser x1 x2`",
     ])
     return "\n".join(lines)
 
@@ -963,7 +1130,10 @@ def format_saved_summary_text(mails: list) -> str:
 async def open_saved_account_by_username(target_message, uid: int, username: str):
     item = get_mail_by_username(username)
     if not item:
-        await target_message.reply_text(f"❌ `{username}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি।", parse_mode="Markdown")
+        await target_message.reply_text(
+            f"❌ `{username}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি। `/saved` লিখে সেভ করা ইউজারনেম দেখুন।",
+            parse_mode="Markdown",
+        )
         return
 
     uname = item.get("username", username)
@@ -994,6 +1164,16 @@ async def open_saved_account_by_username(target_message, uid: int, username: str
     message_to_rec_id[card_msg.message_id] = rec_id
 
 
+async def show_main_menu(target_message, uid: int, title: str = "🛡️ MAIL GUARD BOT", user=None):
+    mails = get_all_saved_mails()
+    total, h_cnt, g_cnt = get_saved_counts(mails)
+    await target_message.reply_text(
+        format_main_menu_card(total, h_cnt, g_cnt, title=title, user=user),
+        reply_markup=build_bottom_reply_keyboard(),
+        parse_mode="Markdown",
+    )
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     logger.info(f"/start received from user_id={uid}, ADMIN_ID={ADMIN_ID}")
@@ -1004,21 +1184,25 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    mails = get_all_saved_mails()
-    total, h_cnt, g_cnt = get_saved_counts(mails)
+    active_section.pop(uid, None)
+    await show_main_menu(update.message, uid, title="🛡️ MAIL GUARD BOT", user=update.effective_user)
 
+
+async def cmd_commands_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update.effective_user.id):
+        return
     await update.message.reply_text(
-        format_main_menu_card(total, h_cnt, g_cnt, title="🛡️ MAIL GUARD BOT"),
-        reply_markup=build_start_keyboard(),
+        format_user_commands_help_card(update.effective_user),
+        reply_markup=build_bottom_reply_keyboard(),
         parse_mode="Markdown",
     )
 
 
 async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if ADMIN_ID == 0 or update.effective_user.id != ADMIN_ID:
         return
     if not context.args:
-        await update.message.reply_text("ব্যবহার: /add 111111 222222")
+        await update.message.reply_text("ব্যবহার: `/add 111111 222222`", parse_mode="Markdown")
         return
 
     users_data = load_json(USERS_FILE, {"allowed_users": []})
@@ -1037,10 +1221,10 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if ADMIN_ID == 0 or update.effective_user.id != ADMIN_ID:
         return
     if not context.args:
-        await update.message.reply_text("ব্যবহার: /remove 111111 222222")
+        await update.message.reply_text("ব্যবহার: `/remove 111111 222222`", parse_mode="Markdown")
         return
 
     users_data = load_json(USERS_FILE, {"allowed_users": []})
@@ -1060,7 +1244,7 @@ async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if ADMIN_ID == 0 or update.effective_user.id != ADMIN_ID:
         return
     users_data = load_json(USERS_FILE, {"allowed_users": []})
     await update.message.reply_text(f"বর্তমান অ্যাক্সেস লিস্ট: {users_data.get('allowed_users', [])}")
@@ -1084,7 +1268,10 @@ async def cmd_edituser(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
         return
     if len(context.args) < 2:
-        await update.message.reply_text("ব্যবহার: `/edituser <পুরনো_ইউজারনেম> <নতুন_ইউজারনেম>`", parse_mode="Markdown")
+        await update.message.reply_text(
+            "ব্যবহার: `/edituser <পুরনো_ইউজারনেম> <নতুন_ইউজারনেম>`\nউদাহরণ: `/edituser x1 gmail_main`",
+            parse_mode="Markdown",
+        )
         return
 
     old_u = context.args[0].strip()
@@ -1111,7 +1298,10 @@ async def cmd_del(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
         return
     if not context.args:
-        await update.message.reply_text("ব্যবহার: `/del <username>` (যেমন `/del x1`)", parse_mode="Markdown")
+        await update.message.reply_text(
+            "ব্যবহার: `/del <username>`\nউদাহরণ: `/del x1`",
+            parse_mode="Markdown",
+        )
         return
 
     arg = " ".join(context.args).strip()
@@ -1134,7 +1324,10 @@ async def cmd_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
         return
     if not context.args:
-        await update.message.reply_text("ব্যবহার: `/code <username>` (যেমন `/code x1`)", parse_mode="Markdown")
+        await update.message.reply_text(
+            "ব্যবহার: `/code <username>`\nউদাহরণ: `/code x1`",
+            parse_mode="Markdown",
+        )
         return
 
     query_str = " ".join(context.args).strip()
@@ -1148,7 +1341,7 @@ async def cmd_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not target:
         await update.message.reply_text(
-            f"❌ `{query_str}` নামে কোনো সেভ করা মেইল পাওয়া যায়নি। `/saved` দিয়ে লিস্ট দেখুন।",
+            f"❌ `{query_str}` নামে কোনো সেভ করা মেইল পাওয়া যায়নি। `/saved` লিখে সেভ করা ইউজারনেম দেখুন।",
             parse_mode="Markdown",
         )
         return
@@ -1186,7 +1379,7 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     mails = get_all_saved_mails()
     if not mails:
-        await update.message.reply_text("চেক করার মতো কোনো সেভ করা মেইল নেই।")
+        await update.message.reply_text("চেক করার মতো কোনো সেভ করা মেইল নেই। আগে মেইল পাঠিয়ে **Save** করুন।", parse_mode="Markdown")
         return
 
     await update.message.reply_text(format_check_all_card(mails), parse_mode="Markdown")
@@ -1243,13 +1436,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "back_start":
         active_section.pop(uid, None)
         awaiting_gmail_auth.discard(uid)
-        mails = get_all_saved_mails()
-        total, h_cnt, g_cnt = get_saved_counts(mails)
-        await query.message.reply_text(
-            format_main_menu_card(total, h_cnt, g_cnt, title="🏠 MAIN MENU"),
-            reply_markup=build_start_keyboard(),
-            parse_mode="Markdown",
-        )
+        await show_main_menu(query.message, uid, title="🏠 MAIN MENU", user=query.from_user)
 
     elif data == "menu_saved":
         mails = get_all_saved_mails()
@@ -1262,9 +1449,19 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "menu_check":
         mails = get_all_saved_mails()
         if not mails:
-            await query.message.reply_text("চেক করার মতো কোনো সেভ করা মেইল নেই।")
+            await query.message.reply_text("চেক করার মতো কোনো সেভ করা মেইল নেই। আগে মেইল পাঠিয়ে **Save** করুন।", parse_mode="Markdown")
             return
         await query.message.reply_text(format_check_all_card(mails), parse_mode="Markdown")
+
+    elif data == "menu_commands_help":
+        await query.message.reply_text(
+            format_user_commands_help_card(query.from_user),
+            reply_markup=build_bottom_reply_keyboard(),
+            parse_mode="Markdown",
+        )
+
+    elif data == "menu_support":
+        await send_support_contact(query.message, user=query.from_user)
 
     elif data == "gmail_auth_link":
         if AUTH_SERVER_URL:
@@ -1282,7 +1479,8 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
             await query.message.reply_text(
-                "⚠️ Gmail OAuth লিংক তৈরি করতে GOOGLE_CLIENT_ID এবং GOOGLE_CLIENT_SECRET সেট করা থাকতে হবে।"
+                "⚠️ Gmail OAuth লিংক তৈরি করতে GOOGLE_CLIENT_ID এবং GOOGLE_CLIENT_SECRET সেট করা থাকতে হবে। সহজ উপায়ে `mail@gmail.com|app_password` পাঠাতে পারেন।",
+                parse_mode="Markdown",
             )
             return
         awaiting_gmail_auth.add(uid)
@@ -1324,7 +1522,8 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         actual_u = item.get("username", uname)
         awaiting_edit_username[uid] = actual_u
         await query.message.reply_text(
-            f"`{actual_u}` (`{item.get('email')}`) এর জন্য **নতুন ইউজারনেম** লিখে পাঠান:",
+            f"`{actual_u}` (`{item.get('email')}`) এর জন্য **নতুন ইউজারনেম** লিখে পাঠান\n"
+            f"উদাহরণ: `new_{actual_u}` (স্পেস দেবেন না)",
             parse_mode="Markdown",
         )
 
@@ -1344,7 +1543,8 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         awaiting_username[uid] = rec
         await query.message.reply_text(
-            f"মেইল `{rec['email']}` সেভ করার জন্য একটি **ইউজারনেম** লিখে পাঠান (যেমন: `x1`):",
+            f"মেইল `{rec['email']}` সেভ করার জন্য একটি **ইউজারনেম** লিখে পাঠান\n"
+            f"উদাহরণ: `x1` বা `mail_01` (স্পেস ছাড়া)",
             parse_mode="Markdown",
         )
 
@@ -1386,7 +1586,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not re.match(r"^[A-Za-z0-9_.-]{1,32}$", new_u):
             awaiting_edit_username[uid] = old_u
             await update.message.reply_text(
-                "⚠️ ইউজারনেমে শুধু অক্ষর, সংখ্যা, `_`, `-` বা `.` ব্যবহার করুন (স্পেস ছাড়া):",
+                "⚠️ ইউজারনেমে শুধু অক্ষর, সংখ্যা, `_`, `-` বা `.` ব্যবহার করুন (যেমন: `x2`, স্পেস ছাড়া):",
                 parse_mode="Markdown",
             )
             return
@@ -1414,7 +1614,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not re.match(r"^[A-Za-z0-9_.-]{1,32}$", username_label):
             awaiting_username[uid] = rec
             await update.message.reply_text(
-                "⚠️ ইউজারনেমে শুধু অক্ষর, সংখ্যা, `_`, `-` বা `.` ব্যবহার করুন (স্পেস ছাড়া):",
+                "⚠️ ইউজারনেমে শুধু অক্ষর, সংখ্যা, `_`, `-` বা `.` ব্যবহার করুন (যেমন: `x1`, স্পেস ছাড়া):",
                 parse_mode="Markdown",
             )
             return
@@ -1456,12 +1656,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             access_token = tok_resp.get("access_token")
             refresh_token = tok_resp.get("refresh_token")
             if not access_token:
-                await update.message.reply_text("❌ Google থেকে `access_token` পাওয়া যায়নি। আবার চেষ্টা করুন।")
+                await update.message.reply_text(
+                    "❌ Google থেকে `access_token` পাওয়া যায়নি। আবার চেষ্টা করুন অথবা `mail@gmail.com|app_password` পাঠান।"
+                )
                 return
             gmail_addr = fetch_gmail_profile_email(access_token)
             if not refresh_token:
                 await update.message.reply_text(
-                    f"⚠️ `{gmail_addr}` কানেক্ট হয়েছে, তবে নতুন `refresh_token` আসেনি। Google Account-এ গিয়ে পূর্বের App অনুমতি রিমুভ করে আবার লিংক থেকে অনুমতি দিন।"
+                    f"⚠️ `{gmail_addr}` কানেক্ট হয়েছে, তবে নতুন `refresh_token` আসেনি। Google Account-এ গিয়ে পূর্বের App অনুমতি রিমুভ করে আবার লিংক থেকে অনুমতি দিন অথবা `app_password` দিয়ে পাঠান।"
                 )
                 return
 
@@ -1495,8 +1697,32 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"❌ Google OAuth এরর: `{str(e)[:140]}`", parse_mode="Markdown")
             return
 
+    if text == "📧 Hotmail / Outlook":
+        await send_hotmail_section(update.message, uid)
+        return
+    if text == "✉️ Gmail":
+        await send_gmail_section(update.message, uid)
+        return
+    if text == "💾 Saved Accounts":
+        await cmd_saved(update, context)
+        return
+    if text == "🔍 Check All":
+        await cmd_check(update, context)
+        return
+    if text in ("📜 Commands / Help", "📜 Commands"):
+        await cmd_commands_help(update, context)
+        return
+    if text == "📞 Support":
+        await send_support_contact(update.message, user=update.effective_user)
+        return
+    if text == "🏠 Main Menu":
+        active_section.pop(uid, None)
+        await show_main_menu(update.message, uid, title="🏠 MAIN MENU", user=update.effective_user)
+        return
+
     sec_hint = active_section.get(uid)
-    email_addr = text.split("|")[0].strip()
+    sep = "|" if "|" in text else (":" if ":" in text else "|")
+    email_addr = text.split(sep)[0].strip()
     ok, reason, codes, platform = inspect_account_line(text, provider_hint=sec_hint)
     provider_val = "gmail" if (sec_hint == "gmail" or email_addr.lower().endswith("@gmail.com")) else "hotmail"
 
@@ -1512,8 +1738,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     save_json(PENDING_FILE, pending_data)
 
     if not ok:
+        hint_fmt = (
+            "`mail@gmail.com|xxxx xxxx xxxx xxxx`"
+            if provider_val == "gmail"
+            else "`mail@outlook.com|refresh_token|client_id`"
+        )
         await update.message.reply_text(
-            f"❌ `{email_addr}` — {reason}\nCode: ?",
+            f"❌ `{email_addr}` — {reason}\n"
+            f"সঠিক নিয়ম: {hint_fmt}\n"
+            "Code: ?",
             parse_mode="Markdown",
         )
         return
@@ -1548,6 +1781,8 @@ def main():
     logger.info("Starting Telegram bot polling...")
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("commands", cmd_commands_help))
+    app.add_handler(CommandHandler("help", cmd_commands_help))
     app.add_handler(CommandHandler("add", cmd_add))
     app.add_handler(CommandHandler("remove", cmd_remove))
     app.add_handler(CommandHandler("users", cmd_users))
