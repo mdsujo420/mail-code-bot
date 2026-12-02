@@ -35,9 +35,9 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
-logger = logging.getLogger("mail_guard_bot")
+logger = logging.getLogger("mail_inbox_bot")
 
-BOT_NAME = os.environ.get("BOT_NAME", "Mail Guard Bot").strip() or "Mail Guard Bot"
+BOT_NAME = os.environ.get("BOT_NAME", "Mail inbox bot").strip() or "Mail inbox bot"
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_ID_RAW = os.environ.get("ADMIN_ID", "0").strip()
 ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW.isdigit() else 0
@@ -1152,7 +1152,7 @@ def format_commands_help_card(user=None, is_admin: bool = False) -> str:
     )
 
 
-def format_main_menu_card(user_id: int, total: int, title: str = "MAIL GUARD PRO", user=None) -> str:
+def format_main_menu_card(user_id: int, total: int, title: str = "Mail inbox bot", user=None) -> str:
     uname_disp = get_support_user_display(user)
     plan_info = get_effective_plan(user_id)
     plan_badge = plan_info["label"]
@@ -1694,7 +1694,7 @@ async def open_saved_account_by_username(target_message, uid: int, username: str
     message_to_rec_id[card_msg.message_id] = rec_id
 
 
-async def show_main_menu(target_message, uid: int, title: str = "MAIL GUARD PRO", user=None):
+async def show_main_menu(target_message, uid: int, title: str = "Mail inbox bot", user=None):
     active_section.pop(uid, None)
     awaiting_payment_proof.pop(uid, None)
     total = len(get_all_saved_mails(owner_id=uid))
@@ -1906,7 +1906,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown",
         )
         return
-    await show_main_menu(update.message, uid, title="MAIL GUARD PRO", user=update.effective_user)
+    await show_main_menu(update.message, uid, title="Mail inbox bot", user=update.effective_user)
 
 
 async def cmd_plans(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2370,7 +2370,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_bulk_section(query.message, uid)
 
     elif data == "back_start":
-        await show_main_menu(query.message, uid, title="MAIL GUARD PRO", user=query.from_user)
+        await show_main_menu(query.message, uid, title="Mail inbox bot", user=query.from_user)
 
     elif data == "menu_saved":
         if not is_section_unlocked(uid, "saved"):
@@ -2744,7 +2744,7 @@ def main():
         raise RuntimeError("BOT_TOKEN সেট করা নেই।")
     if ADMIN_ID == 0:
         logger.warning("ADMIN_ID is 0 or not a valid integer! Check Secrets.ADMIN_ID")
-    logger.info("Starting Mail Guard bot polling...")
+    logger.info("Starting Mail inbox bot polling...")
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("plans", cmd_plans))
