@@ -105,11 +105,25 @@ def save_json(path: Path, data):
     tmp_path.replace(path)
 
 
+def detect_provider_from_line(raw_line: str, explicit_provider: str | None = None) -> str:
+    if explicit_provider and explicit_provider.lower().strip() in ("gmail", "hotmail", "outlook"):
+        p = explicit_provider.lower().strip()
+        return "gmail" if p == "gmail" else "hotmail"
+    raw = (raw_line or "").lower()
+    sep = "|" if "|" in raw else (":" if ":" in raw else "|")
+    email_addr = raw.split(sep)[0].strip()
+    if "@gmail.com" in email_addr or "@googlemail.com" in email_addr:
+        return "gmail"
+    return "hotmail"
+
+
 def get_account_provider(item: dict | None = None) -> str:
     if isinstance(item, dict):
         prov = str(item.get("provider") or "").lower().strip()
-        if prov:
+        if prov in ("gmail", "hotmail"):
             return prov
+        if item.get("raw"):
+            return detect_provider_from_line(str(item.get("raw")))
     return "hotmail"
 
 
@@ -323,6 +337,7 @@ def detect_platform(sender: str, subject: str, body_text: str) -> str:
         ("Instagram", ["instagram", "mail.instagram.com"]),
         ("Facebook", ["facebook", "facebookmail.com", "meta"]),
         ("Microsoft", ["microsoft", "accountprotection.microsoft.com", "outlook", "hotmail"]),
+        ("Google", ["google", "accounts.google.com", "gmail"]),
         ("WhatsApp", ["whatsapp"]),
         ("Telegram", ["telegram"]),
         ("TikTok", ["tiktok"]),
@@ -409,6 +424,46 @@ def parse_raw_rfc822(raw_bytes: bytes):
     except Exception:
         txt = raw_bytes.decode("utf-8", errors="ignore")
         return "", "", txt, None
+
+
+def check_gmail_imap(email_addr: str, app_password: str, recent_only: bool = False):
+    try:
+        imap = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=15)
+        imap.login(email_addr, app_password)
+        for folder in ["INBOX", "[Gmail]/Spam", "[Gmail]/All Mail"]:
+            try:
+                status, _ = imap.select(f'"{folder}"' if folder.startswith("[") else folder)
+                if status != "OK":
+                    continue
+                st, data = imap.search(None, "ALL")
+                if st == "OK" and data and data[0]:
+                    msg_ids = data[0].split()[-10:]
+                    for mid in reversed(msg_ids):
+                        _, msg_data = imap.fetch(mid, "(RFC822)")
+                        for part in msg_data:
+                            if isinstance(part, tuple):
+                                sender, subj, body_txt, dt_obj = parse_raw_rfc822(part[1])
+                                if recent_only and not is_within_recent_window(dt_obj):
+                                    continue
+                                codes, platform = extract_code_and_platform(sender, subj, body_txt)
+                                if codes:
+                                    try:
+                                        imap.logout()
+                                    except Exception:
+                                        pass
+                                    return True, "ACTIVE", codes, platform
+            except Exception:
+                continue
+        try:
+            imap.logout()
+        except Exception:
+            pass
+        return True, "ACTIVE", [], "?"
+    except imaplib.IMAP4.error as e:
+        err_msg = str(e)[:120]
+        return False, f"Gmail লগইন ব্যর্থ ({err_msg})", [], "?"
+    except Exception as e:
+        return False, f"Gmail কানেকশন এরর: {str(e)[:120]}", [], "?"
 
 
 def request_outlook_token(refresh_token: str, client_id: str, scope: str | None = None):
@@ -551,11 +606,18 @@ def check_outlook_oauth(email_addr: str, refresh_token: str, client_id: str, rec
     return False, "OAuth রিফ্রেশ টোকেন নষ্ট বা মেয়াদোত্তীর্ণ", [], "?"
 
 
-def inspect_hotmail_line(raw_line: str, recent_only: bool = False):
+def inspect_mail_line(raw_line: str, provider: str | None = None, recent_only: bool = False):
     raw = (raw_line or "").strip()
     sep = "|" if "|" in raw else (":" if ":" in raw else "|")
     parts = [p.strip() for p in raw.split(sep)]
     email_addr = parts[0]
+    prov = detect_provider_from_line(raw, provider)
+
+    if prov == "gmail":
+        if len(parts) >= 2 and parts[1]:
+            app_pass = parts[1].replace(" ", "")
+            return check_gmail_imap(email_addr, app_pass, recent_only=recent_only)
+        return False, "Gmail নিয়ম: user@gmail.com|app_password", [], "?"
 
     if len(parts) == 3 and parts[1] and parts[2]:
         return check_outlook_oauth(email_addr, parts[1], parts[2], recent_only=recent_only)
@@ -563,11 +625,11 @@ def inspect_hotmail_line(raw_line: str, recent_only: bool = False):
     if len(parts) >= 4 and parts[2] and parts[3]:
         return check_outlook_oauth(email_addr, parts[2], parts[3], recent_only=recent_only)
 
-    return False, "সঠিক নিয়ম: email|refresh_token|client_id", [], "?"
+    return False, "সঠিক নিয়ম: email|refresh_token|client_id অথবা gmail|app_password", [], "?"
 
 
 def inspect_account_line(raw_line: str, provider: str | None = None, recent_only: bool = False):
-    return inspect_hotmail_line(raw_line, recent_only=recent_only)
+    return inspect_mail_line(raw_line, provider=provider, recent_only=recent_only)
 
 
 def build_bottom_reply_keyboard() -> ReplyKeyboardMarkup:
@@ -575,18 +637,21 @@ def build_bottom_reply_keyboard() -> ReplyKeyboardMarkup:
         [
             [
                 KeyboardButton("📧 Hotmail / Outlook"),
+                KeyboardButton("✉️ Gmail"),
+            ],
+            [
                 KeyboardButton("📦 Bulk Mail"),
-            ],
-            [
                 KeyboardButton("✉️ Single Mail"),
+            ],
+            [
                 KeyboardButton("💾 Saved Accounts"),
-            ],
-            [
                 KeyboardButton("🔍 Check All"),
-                KeyboardButton("📜 Commands / Help"),
             ],
             [
+                KeyboardButton("📜 Commands / Help"),
                 KeyboardButton("📞 Support"),
+            ],
+            [
                 KeyboardButton("🏠 Main Menu"),
             ],
         ],
@@ -742,14 +807,15 @@ def format_user_commands_help_card(user=None) -> str:
         "• `/start` — মেইন মেনু ও নিচের বাটন চালু করে\n"
         "• `/bulk` — Bulk Mail সেকশন চালু করে\n"
         "• `/commands` বা `/help` — কমান্ড ও হেল্প দেখায়\n"
-        "• `/saved` — সেভ করা সব Hotmail/Outlook দেখায়\n"
+        "• `/saved` — সেভ করা সব মেইল দেখায়\n"
         "• `/code <user>` — সেভ মেইলের OTP আনে (`/code x1`)\n"
         "• `/edituser <old> <new>` — ইউজারনেম বদলায় (`/edituser x1 x2`)\n"
         "• `/del <user>` — সেভ মেইল ডিলিট করে (`/del x1`)\n"
         "• `/check` — সেভ মেইলগুলো সচল কি না চেক করে\n"
         "────────────────────────\n"
         "**সহজ হেল্প গাইড:**\n"
-        "• নিয়ম: `mail@outlook.com|refresh_token|client_id`\n"
+        "• Hotmail/Outlook: `mail@outlook.com|refresh_token|client_id`\n"
+        "• Gmail: `user@gmail.com|app_password`\n"
         "• Hotmail/Outlook-এ গিয়ে **Bulk Mail** বা **Single Mail** বেছে নিন।\n"
         "• Single Mail-এ সেভ করা মেইল ও **One Time Use** পাবেন।\n"
         "────────────────────────\n"
@@ -757,18 +823,18 @@ def format_user_commands_help_card(user=None) -> str:
     )
 
 
-def format_main_menu_card(total: int, title: str = "🛡️ HOTMAIL GUARD", user=None) -> str:
+def format_main_menu_card(total: int, title: str = "🛡️ MAIL GUARD BOT", user=None) -> str:
     uname_disp = get_support_user_display(user)
     return (
         "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
         f"┃  {title:<20}┃\n"
         "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
         f"• **Username:** `{uname_disp}`\n"
-        f"• **Saved Mail:** **{total}** টি\n"
+        f"• **Saved Mails:** **{total}** টি\n"
         "────────────────────────\n"
-        "• **Hotmail/Outlook নিয়ম:**\n"
-        "  `mail@outlook.com|refresh_token|client_id`\n"
-        "• **সেকশনসমূহ:** `Bulk Mail`, `Single Mail` (Saved + `One Time Use`)\n"
+        "• **Hotmail/Outlook:** `mail@outlook.com|refresh_token|client_id`\n"
+        "• **Gmail:** `user@gmail.com|app_password`\n"
+        "• **সেকশনসমূহ:** `Hotmail / Outlook`, `Gmail`, `Bulk Mail`, `Single Mail`\n"
         "────────────────────────\n"
         "**কোনো প্রয়োজন বা দরকার হলে এখানে নক দিন।**"
     )
@@ -785,6 +851,25 @@ def format_hotmail_hub_card(total_saved: int) -> str:
         "• **Single Mail:** সেভ করা মেইল বা **One Time Use** দিয়ে কাজ করুন\n"
         "• **Main Menu:** মূল মেনুতে ফিরে যান"
     )
+
+
+def format_gmail_section_card(gmail_mails: list) -> str:
+    lines = [
+        "┏━━━━━━━━━━━━━━━━━━━━━━┓",
+        "┃       ✉️ GMAIL       ┃",
+        "┗━━━━━━━━━━━━━━━━━━━━━━┛",
+        f"• **Saved Gmail:** **{len(gmail_mails)}** টি",
+        "────────────────────────",
+        "• Gmail অ্যাড ও OTP নিতে পাঠান:\n  `user@gmail.com|app_password`",
+        "• সেভ করলে যেকোনো সময় লগইন/সেভড অবস্থায় OTP নিতে পারবেন।",
+    ]
+    if gmail_mails:
+        lines.append("────────────────────────")
+        for item in gmail_mails[:12]:
+            uname = item.get("username", "unknown")
+            addr = item.get("email", "N/A")
+            lines.append(f"• 👤 `{uname}` — `{addr}`")
+    return "\n".join(lines)
 
 
 def format_single_mail_section_card(saved_mails: list) -> str:
@@ -815,8 +900,9 @@ def format_onetime_section_card() -> str:
         "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
         "┃   ⚡ ONE TIME USE    ┃\n"
         "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
-        "• মেইল সেভ না করেই সরাসরি OTP দেখতে নিচের নিয়মে মেইল পাঠান:\n"
+        "• মেইল সেভ না করেই সরাসরি OTP দেখতে পাঠান:\n"
         "  `mail@outlook.com|refresh_token|client_id`\n"
+        "  অথবা `user@gmail.com|app_password`\n"
         "────────────────────────\n"
         "• কার্ডে **Refresh** বা **Remove** বাটন থাকবে; ডাটাবেজে সেভ হবে না।"
     )
@@ -829,6 +915,7 @@ def format_bulk_section_card() -> str:
         "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
         "• আপনার কাজের সব মেইল একসাথে কপি করে পেস্ট করে সেন্ড করুন:\n"
         "  `mail@outlook.com|refresh_token|client_id`\n"
+        "  অথবা `user@gmail.com|app_password`\n"
         "• সাম্প্রতিক **১০ মিনিটের** মধ্যে আসা নতুন কোড চেক করবে।\n"
         "────────────────────────\n"
         "• যে মেইলে কোড আসবে, সেই মেইল ও OTP কার্ডে শো করবে।\n"
@@ -898,7 +985,8 @@ def format_check_all_card(mails: list) -> str:
     for item in mails:
         email_addr = item.get("email", "")
         uname = item.get("username", "unknown")
-        ok, reason, _, _ = inspect_hotmail_line(item.get("raw", ""), recent_only=False)
+        prov = get_account_provider(item)
+        ok, reason, _, _ = inspect_mail_line(item.get("raw", ""), provider=prov, recent_only=False)
         if ok:
             lines.append(f"• ✅ `{uname}` — সচল")
             lines.append(f"  └ `{email_addr}`")
@@ -950,6 +1038,18 @@ async def send_hotmail_hub(target_message, uid: int):
     )
 
 
+async def send_gmail_section(target_message, uid: int):
+    active_section[uid] = "gmail"
+    all_mails = get_all_saved_mails()
+    gmail_mails = [m for m in all_mails if get_account_provider(m) == "gmail"]
+    kb = build_saved_list_keyboard(gmail_mails)
+    await target_message.reply_text(
+        format_gmail_section_card(gmail_mails),
+        reply_markup=kb or build_bottom_reply_keyboard(),
+        parse_mode="Markdown",
+    )
+
+
 async def send_single_mail_section(target_message, uid: int):
     active_section[uid] = "single"
     saved_mails = get_all_saved_mails()
@@ -990,7 +1090,7 @@ def format_saved_summary_text(mails: list) -> str:
             "• **Total Mail:** **0** টি\n"
             "────────────────────────\n"
             "কোনো মেইল সেভ করা নেই।\n"
-            "Single Mail-এ গিয়ে মেইল পাঠিয়ে **Save** চেপে ইউজারনেম (যেমন: `x1`) দিন।"
+            "Single Mail বা Gmail-এ গিয়ে মেইল পাঠিয়ে **Save** চেপে ইউজারনেম (যেমন: `x1`) দিন।"
         )
 
     lines = [
@@ -1025,7 +1125,8 @@ async def open_saved_account_by_username(target_message, uid: int, username: str
         return
 
     uname = item.get("username", username)
-    ok, reason, codes, platform = inspect_hotmail_line(item.get("raw", ""), recent_only=False)
+    prov = get_account_provider(item)
+    ok, reason, codes, platform = inspect_mail_line(item.get("raw", ""), provider=prov, recent_only=False)
     email_addr = item.get("email", "")
 
     if not ok:
@@ -1041,6 +1142,7 @@ async def open_saved_account_by_username(target_message, uid: int, username: str
         "raw": item.get("raw", ""),
         "codes": codes,
         "platform": platform,
+        "provider": prov,
         "username": uname,
         "saved": True,
         "one_time": False,
@@ -1051,7 +1153,7 @@ async def open_saved_account_by_username(target_message, uid: int, username: str
     message_to_rec_id[card_msg.message_id] = rec_id
 
 
-async def show_main_menu(target_message, uid: int, title: str = "🛡️ HOTMAIL GUARD", user=None):
+async def show_main_menu(target_message, uid: int, title: str = "🛡️ MAIL GUARD BOT", user=None):
     active_section.pop(uid, None)
     total = len(get_all_saved_mails())
     await target_message.reply_text(
@@ -1065,7 +1167,7 @@ async def process_bulk_input(update: Update, uid: int, raw_text: str):
     lines = [ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()]
     if not lines:
         await update.message.reply_text(
-            "⚠️ বাল্ক সেকশনে এক বা একাধিক মেইল লাইন পাঠান:\n`mail@outlook.com|refresh_token|client_id`",
+            "⚠️ বাল্ক সেকশনে এক বা একাধিক মেইল লাইন পাঠান:\n`mail@outlook.com|refresh_token|client_id`\nঅথবা `user@gmail.com|app_password`",
             parse_mode="Markdown",
         )
         return
@@ -1073,7 +1175,8 @@ async def process_bulk_input(update: Update, uid: int, raw_text: str):
     for idx, line in enumerate(lines, start=1):
         sep = "|" if "|" in line else (":" if ":" in line else "|")
         email_addr = line.split(sep)[0].strip()
-        ok, reason, codes, platform = inspect_hotmail_line(line, recent_only=True)
+        prov = detect_provider_from_line(line)
+        ok, reason, codes, platform = inspect_mail_line(line, provider=prov, recent_only=True)
 
         bulk_id = f"{uid}_bulk_{idx}_{abs(hash(f'{line}_{idx}')) % 1000000}"
         bulk_records[bulk_id] = {
@@ -1081,6 +1184,7 @@ async def process_bulk_input(update: Update, uid: int, raw_text: str):
             "raw": line,
             "codes": codes,
             "platform": platform,
+            "provider": prov,
         }
 
         if not ok:
@@ -1110,7 +1214,8 @@ async def refresh_bulk_in_place(bulk_id: str, target_msg):
         return
 
     email_addr = rec["email"]
-    ok, reason, codes, platform = inspect_hotmail_line(rec["raw"], recent_only=True)
+    prov = rec.get("provider") or detect_provider_from_line(rec["raw"])
+    ok, reason, codes, platform = inspect_mail_line(rec["raw"], provider=prov, recent_only=True)
     if not ok:
         try:
             await target_msg.edit_text(
@@ -1144,7 +1249,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    await show_main_menu(update.message, uid, title="🛡️ HOTMAIL GUARD", user=update.effective_user)
+    await show_main_menu(update.message, uid, title="🛡️ MAIL GUARD BOT", user=update.effective_user)
 
 
 async def cmd_bulk(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1314,7 +1419,8 @@ async def cmd_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     uname = target.get("username", query_str)
     email_addr = target.get("email", "")
-    ok, reason, codes, platform = inspect_hotmail_line(target.get("raw", ""), recent_only=False)
+    prov = get_account_provider(target)
+    ok, reason, codes, platform = inspect_mail_line(target.get("raw", ""), provider=prov, recent_only=False)
     if not ok:
         await update.message.reply_text(f"❌ `{email_addr}` (`{uname}`) — {reason}\nCode: ?", parse_mode="Markdown")
         return
@@ -1325,6 +1431,7 @@ async def cmd_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "raw": target.get("raw", ""),
         "codes": codes,
         "platform": platform,
+        "provider": prov,
         "username": uname,
         "saved": True,
         "one_time": False,
@@ -1361,9 +1468,10 @@ async def refresh_record_in_place(rec_id: str, context: ContextTypes.DEFAULT_TYP
 
     email_addr = rec["email"]
     uname = rec.get("username")
+    prov = rec.get("provider") or detect_provider_from_line(rec["raw"])
     is_saved = bool(rec.get("saved"))
     is_onetime = bool(rec.get("one_time"))
-    ok, reason, codes, platform = inspect_hotmail_line(rec["raw"], recent_only=False)
+    ok, reason, codes, platform = inspect_mail_line(rec["raw"], provider=prov, recent_only=False)
     if not ok:
         try:
             await target_msg.edit_text(f"❌ `{email_addr}` — {reason}\nCode: ?", parse_mode="Markdown")
@@ -1399,6 +1507,9 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "sec_hotmail":
         await send_hotmail_hub(query.message, uid)
+
+    elif data == "sec_gmail":
+        await send_gmail_section(query.message, uid)
 
     elif data == "sec_single":
         await send_single_mail_section(query.message, uid)
@@ -1579,14 +1690,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+        prov = rec.get("provider") or detect_provider_from_line(rec["raw"])
         add_saved_mail({
             "username": username_label,
             "email": rec["email"],
-            "provider": "hotmail",
+            "provider": prov,
             "raw": rec["raw"],
             "saved_by": uid,
         })
         rec["username"] = username_label
+        rec["provider"] = prov
         rec["saved"] = True
         rec["one_time"] = False
         rec_id = f"{uid}_saved_{username_label}_{abs(hash(rec['raw'])) % 100000}"
@@ -1609,6 +1722,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if text == "📧 Hotmail / Outlook":
         await send_hotmail_hub(update.message, uid)
+        return
+    if text in ("✉️ Gmail", "Gmail"):
+        await send_gmail_section(update.message, uid)
         return
     if text in ("📦 Bulk Mail", "📦 Bulk"):
         await send_bulk_section(update.message, uid)
@@ -1640,7 +1756,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     is_onetime = sec == "onetime"
     sep = "|" if "|" in text else (":" if ":" in text else "|")
     email_addr = text.split(sep)[0].strip()
-    ok, reason, codes, platform = inspect_hotmail_line(text, recent_only=False)
+    prov = detect_provider_from_line(text, "gmail" if sec == "gmail" else None)
+    ok, reason, codes, platform = inspect_mail_line(text, provider=prov, recent_only=False)
 
     pending_data = load_json(PENDING_FILE, {"last_checked": []})
     pending_data["last_checked"].append({
@@ -1649,6 +1766,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "reason": reason,
         "codes": codes,
         "platform": platform,
+        "provider": prov,
         "by": uid,
     })
     save_json(PENDING_FILE, pending_data)
@@ -1656,7 +1774,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not ok:
         await update.message.reply_text(
             f"❌ `{email_addr}` — {reason}\n"
-            "সঠিক নিয়ম: `mail@outlook.com|refresh_token|client_id`\n"
+            "নিয়ম: `mail@outlook.com|refresh_token|client_id` অথবা `user@gmail.com|app_password`\n"
             "Code: ?",
             parse_mode="Markdown",
         )
@@ -1668,7 +1786,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "raw": text,
         "codes": codes,
         "platform": platform,
-        "provider": "hotmail",
+        "provider": prov,
         "saved": False,
         "one_time": is_onetime,
     }
