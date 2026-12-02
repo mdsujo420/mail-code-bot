@@ -1,18 +1,41 @@
 import json
+import logging
 import os
 import time
 import urllib.parse
 import urllib.request
-from bot import inspect_account_line, load_json, save_json, PENDING_FILE, SAVED_FILE, USERS_FILE
+from pathlib import Path
+from pymongo import MongoClient
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-ADMIN_ID = os.environ.get("ADMIN_ID", "").strip()
-DURATION_MINUTES = max(1, int(os.environ.get("DURATION_MINUTES", "120") or "120"))
-CHECK_INTERVAL_SECONDS = max(10, int(os.environ.get("CHECK_INTERVAL_SECONDS", "300") or "300"))
+from bot import (
+    ADMIN_ID,
+    BOT_TOKEN,
+    MONGODB_URI,
+    SAVED_FILE,
+    USERS_FILE,
+    ensure_files,
+    get_account_provider,
+    inspect_account_line,
+    load_json,
+)
+
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger("mail_worker")
+
+DURATION_MINUTES_RAW = os.environ.get("DURATION_MINUTES", "120").strip()
+CHECK_INTERVAL_RAW = os.environ.get("CHECK_INTERVAL_SECONDS", "300").strip()
+
+DURATION_MINUTES = int(DURATION_MINUTES_RAW) if DURATION_MINUTES_RAW.isdigit() else 120
+CHECK_INTERVAL_SECONDS = int(CHECK_INTERVAL_RAW) if CHECK_INTERVAL_RAW.isdigit() else 300
+
+STATE_FILE = Path("data/worker_dead_state.json")
 
 
-def send_tg(chat_id: str, text: str):
-    if not BOT_TOKEN or not chat_id or not text:
+def send_telegram_alert(chat_id: int, text: str):
+    if not BOT_TOKEN or not chat_id:
         return
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     data = urllib.parse.urlencode({
@@ -22,84 +45,107 @@ def send_tg(chat_id: str, text: str):
     }).encode("utf-8")
     req = urllib.request.Request(url, data=data, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            resp.read()
-    except Exception:
-        pass
+        urllib.request.urlopen(req, timeout=15)
+    except Exception as e:
+        logger.warning(f"Failed to send Telegram alert to {chat_id}: {e}")
 
 
-def broadcast_alert(text: str):
-    if ADMIN_ID:
-        send_tg(ADMIN_ID, text)
-    users_data = load_json(USERS_FILE, {"allowed_users": []})
-    for uid in users_data.get("allowed_users", []):
-        send_tg(str(uid), text)
+def get_worker_mails() -> list:
+    if MONGODB_URI:
+        try:
+            client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=8000)
+            db = client.get_default_database()
+            docs = list(db["saved_mails"].find({}, {"_id": 0}))
+            client.close()
+            return docs
+        except Exception as e:
+            logger.warning(f"MongoDB read failed in worker, falling back to JSON: {e}")
 
-
-def run_cycle():
-    # ১. সেভ করা মেইল নষ্ট হয়েছে কি না চেক
     saved_data = load_json(SAVED_FILE, {"mails": []})
-    mails = saved_data.get("mails", [])
-    dead_saved_alerts = []
+    return saved_data.get("mails", [])
+
+
+def get_alert_recipients() -> list:
+    users_data = load_json(USERS_FILE, {"allowed_users": []})
+    recipients = set(users_data.get("allowed_users", []))
+    if ADMIN_ID != 0:
+        recipients.add(ADMIN_ID)
+    return sorted(recipients)
+
+
+def load_dead_state() -> set:
+    if not STATE_FILE.exists():
+        return set()
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return set(data.get("notified_dead", []))
+    except Exception:
+        return set()
+
+
+def save_dead_state(dead_emails: set):
+    ensure_files()
+    STATE_FILE.write_text(
+        json.dumps({"notified_dead": sorted(dead_emails)}, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def run_check_cycle():
+    mails = get_worker_mails()
+    if not mails:
+        logger.info("No saved mails to check.")
+        return
+
+    notified_dead = load_dead_state()
+    currently_dead = set()
+    recipients = get_alert_recipients()
 
     for idx, item in enumerate(mails, start=1):
-        email_addr, ok, reason, _ = inspect_account_line(item.get("raw", ""))
-        if not ok and not item.get("dead_notified"):
-            uname = item.get("username", "unknown")
-            dead_saved_alerts.append(
-                f"🚨 **অ্যালার্ট!** আপনার সেভ করা **#{idx}** নম্বর জিমেইল/মেইল (**ইউজারনেম: `{uname}`**) নষ্ট হয়ে গেছে!\n"
-                f"• মেইল: `{email_addr}`\n• কারণ: {reason}"
-            )
-            item["dead_notified"] = True
+        email_addr = (item.get("email") or "").strip()
+        uname = item.get("username", "unknown")
+        prov = get_account_provider(item)
+        ok, reason, _, _ = inspect_account_line(item.get("raw", ""), provider_hint=prov)
 
-    if dead_saved_alerts:
-        save_json(SAVED_FILE, saved_data)
-        broadcast_alert("\n\n".join(dead_saved_alerts))
+        if not ok:
+            currently_dead.add(email_addr)
+            if email_addr not in notified_dead:
+                alert_msg = (
+                    "⚠️ **Dead Account Alert!**\n\n"
+                    f"• **Serial:** `#{idx}`\n"
+                    f"• **Username:** `{uname}`\n"
+                    f"• **Type:** `{prov}`\n"
+                    f"• **Email:** `{email_addr}`\n"
+                    f"• **Reason:** {reason}"
+                )
+                for uid in recipients:
+                    send_telegram_alert(uid, alert_msg)
+        else:
+            if email_addr in notified_dead:
+                logger.info(f"Account recovered: {email_addr}")
 
-    # ২. সাম্প্রতিক চেক হওয়া মেইলের মধ্যে নষ্ট মেইল থাকলে জানানো
-    pending_data = load_json(PENDING_FILE, {"last_checked": []})
-    last_checked = pending_data.get("last_checked", [])
-    dead_new_alerts = [
-        f"❌ এই জিমেইলটা **নষ্ট হয়ে গেছে**: `{x.get('email')}` ({x.get('reason')})"
-        for x in last_checked
-        if not x.get("ok")
-    ]
-    if dead_new_alerts:
-        broadcast_alert("\n".join(dead_new_alerts))
-        pending_data["last_checked"] = []
-        save_json(PENDING_FILE, pending_data)
-
-
-def sleep_until_next_check(seconds: int, end_time: float):
-    slept = 0
-    while slept < seconds:
-        if time.time() >= end_time:
-            break
-        time.sleep(1)
-        slept += 1
+    save_dead_state(currently_dead)
+    logger.info(f"Checked {len(mails)} accounts. Dead: {len(currently_dead)}")
 
 
 def main():
+    ensure_files()
+    total_seconds = max(60, DURATION_MINUTES * 60)
+    interval = max(30, CHECK_INTERVAL_SECONDS)
     start_time = time.time()
-    end_time = start_time + DURATION_MINUTES * 60
-    print(f"Worker started for {DURATION_MINUTES} minute(s), interval={CHECK_INTERVAL_SECONDS}s", flush=True)
+    logger.info(f"Starting worker for {DURATION_MINUTES} min (interval={interval}s)...")
 
-    cycle_num = 0
-    while time.time() < end_time:
-        cycle_num += 1
-        print(f"Cycle #{cycle_num} running...", flush=True)
+    while True:
         try:
-            run_cycle()
+            run_check_cycle()
         except Exception as e:
-            print(f"Cycle #{cycle_num} error: {e}", flush=True)
+            logger.error(f"Worker cycle error: {e}")
 
-        if time.time() >= end_time:
+        elapsed = time.time() - start_time
+        if elapsed + interval >= total_seconds:
+            logger.info("Worker duration completed. Exiting cleanly.")
             break
-
-        remaining = end_time - time.time()
-        sleep_until_next_check(min(CHECK_INTERVAL_SECONDS, int(remaining)), end_time)
-
-    print("Worker finished cleanly.", flush=True)
+        time.sleep(interval)
 
 
 if __name__ == "__main__":
