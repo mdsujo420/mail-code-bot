@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -35,6 +36,7 @@ GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
 GOOGLE_REDIRECT_URI = os.environ.get("GOOGLE_REDIRECT_URI", "http://localhost").strip()
 AUTH_SERVER_URL = os.environ.get("AUTH_SERVER_URL", "").strip().rstrip("/")
 MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
+MONGODB_DB_NAME = os.environ.get("MONGODB_DB", "mail_bot_db").strip() or "mail_bot_db"
 
 DATA_DIR = Path("data")
 USERS_FILE = DATA_DIR / "access_users.json"
@@ -56,7 +58,12 @@ def get_mails_collection():
         return None
     if _mongo_client is None:
         _mongo_client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=8000)
-    db = _mongo_client.get_default_database()
+    try:
+        db = _mongo_client.get_default_database()
+    except Exception:
+        db = _mongo_client[MONGODB_DB_NAME]
+    if db is None:
+        db = _mongo_client[MONGODB_DB_NAME]
     return db["saved_mails"]
 
 
@@ -98,11 +105,41 @@ def get_all_saved_mails() -> list:
     return saved_data.get("mails", [])
 
 
-def add_saved_mail(item: dict) -> int:
+def get_mail_by_username(username: str):
+    uname = (username or "").strip()
+    if not uname:
+        return None
     col = get_mails_collection()
     if col is not None:
         try:
-            existing = col.find_one({"email": item.get("email")})
+            doc = col.find_one({"username": uname}, {"_id": 0})
+            if doc:
+                return doc
+            doc_ci = col.find_one(
+                {"username": {"$regex": f"^{re.escape(uname)}$", "$options": "i"}},
+                {"_id": 0},
+            )
+            if doc_ci:
+                return doc_ci
+        except Exception as e:
+            logger.warning(f"MongoDB lookup by username failed, using JSON fallback: {e}")
+
+    for item in get_all_saved_mails():
+        if str(item.get("username", "")).lower() == uname.lower():
+            return item
+    return None
+
+
+def add_saved_mail(item: dict) -> int:
+    uname = (item.get("username") or "").strip()
+    col = get_mails_collection()
+    if col is not None:
+        try:
+            existing = None
+            if uname:
+                existing = col.find_one({"username": uname})
+            if not existing and item.get("email"):
+                existing = col.find_one({"email": item.get("email")})
             if existing:
                 col.update_one({"_id": existing["_id"]}, {"$set": dict(item)})
             else:
@@ -113,10 +150,54 @@ def add_saved_mail(item: dict) -> int:
 
     saved_data = load_json(SAVED_FILE, {"mails": []})
     mails = saved_data.get("mails", [])
-    mails.append(dict(item))
+    replaced = False
+    for idx, m in enumerate(mails):
+        if (uname and str(m.get("username", "")).lower() == uname.lower()) or (
+            item.get("email") and m.get("email") == item.get("email")
+        ):
+            mails[idx] = dict(item)
+            replaced = True
+            break
+    if not replaced:
+        mails.append(dict(item))
     saved_data["mails"] = mails
     save_json(SAVED_FILE, saved_data)
     return len(mails)
+
+
+def remove_saved_mail_by_username(username: str):
+    uname = (username or "").strip()
+    if not uname:
+        return None
+
+    removed_doc = None
+    col = get_mails_collection()
+    if col is not None:
+        try:
+            doc = col.find_one({"username": uname}) or col.find_one(
+                {"username": {"$regex": f"^{re.escape(uname)}$", "$options": "i"}}
+            )
+            if doc:
+                col.delete_one({"_id": doc["_id"]})
+                doc.pop("_id", None)
+                removed_doc = doc
+        except Exception as e:
+            logger.warning(f"MongoDB delete by username failed, using JSON fallback: {e}")
+
+    saved_data = load_json(SAVED_FILE, {"mails": []})
+    mails = saved_data.get("mails", [])
+    kept = []
+    for m in mails:
+        if str(m.get("username", "")).lower() == uname.lower():
+            if removed_doc is None:
+                removed_doc = m
+        else:
+            kept.append(m)
+    if len(kept) != len(mails):
+        saved_data["mails"] = kept
+        save_json(SAVED_FILE, saved_data)
+
+    return removed_doc
 
 
 def remove_saved_mail_by_index(index_1_based: int):
@@ -521,7 +602,7 @@ def check_gmail_oauth_refresh(email_addr: str, refresh_token: str):
         access_token = tok_data.get("access_token")
         if not access_token:
             return False, "Google access_token পাওয়া যায়নি", [], "?"
-        resolved_email = email_addr or fetch_gmail_profile_email(access_token)
+        fetch_gmail_profile_email(access_token)
         codes, platform = fetch_gmail_api_codes(access_token)
         return True, "ACTIVE", codes, platform
     except urllib.error.HTTPError as e:
@@ -592,7 +673,7 @@ def inspect_account_line(raw_line: str, provider_hint: str | None = None):
     return False, "ফরম্যাট অসম্পূর্ণ বা ভুল", [], "?"
 
 
-def build_mail_keyboard(rec_id: str) -> InlineKeyboardMarkup:
+def build_unsaved_mail_keyboard(rec_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("💾 Save", callback_data=f"save_{rec_id}"),
@@ -602,6 +683,33 @@ def build_mail_keyboard(rec_id: str) -> InlineKeyboardMarkup:
             InlineKeyboardButton("🔄 Refresh", callback_data=f"ref_{rec_id}"),
         ],
     ])
+
+
+def build_saved_mail_keyboard(rec_id: str, username: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🔄 Refresh", callback_data=f"ref_{rec_id}"),
+            InlineKeyboardButton("🔐 Access Details", callback_data=f"acc_{username}"),
+        ],
+        [
+            InlineKeyboardButton("🗑️ Delete", callback_data=f"delu_{username}"),
+        ],
+    ])
+
+
+def build_saved_list_keyboard(mails: list) -> InlineKeyboardMarkup | None:
+    if not mails:
+        return None
+    rows = []
+    for item in mails[:16]:
+        uname = str(item.get("username") or "").strip()
+        if not uname:
+            continue
+        rows.append([
+            InlineKeyboardButton(f"⚡ {uname}", callback_data=f"codeu_{uname}"),
+            InlineKeyboardButton(f"🔐 {uname}", callback_data=f"acc_{uname}"),
+        ])
+    return InlineKeyboardMarkup(rows) if rows else None
 
 
 def build_start_keyboard() -> InlineKeyboardMarkup:
@@ -617,34 +725,51 @@ def build_start_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-def format_mail_card(email_addr: str, codes: list, platform: str) -> str:
+def format_mail_card(email_addr: str, codes: list, platform: str, username: str | None = None) -> str:
     code_val = f"`{codes[0]}`" if codes else "?"
     plat_val = platform if codes and platform else "?"
+    user_line = f"• **Username:** `{username}`\n" if username else ""
     return (
-        "╭────────────────────────╮\n"
-        "│      📩 **OTP CODE CARD**      │\n"
-        "╰────────────────────────╯\n"
+        "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
+        "┃    ⚡ OTP CODE CARD    ┃\n"
+        "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
+        f"{user_line}"
         f"• **Email:** `{email_addr}`\n"
         f"• **Code:** {code_val}\n"
         f"• **Platform:** **{plat_val}**\n"
-        "──────────────────────────\n"
-        "নিচের বাটন থেকে সেভ, রিমুভ বা রিফ্রেশ করুন।"
+        "────────────────────────\n"
+        "_নিচের বাটন থেকে প্রয়োজনীয় অ্যাকশন নিন।_"
+    )
+
+
+def format_access_details_card(item: dict) -> str:
+    uname = item.get("username", "unknown")
+    email_addr = item.get("email", "N/A")
+    prov = get_account_provider(item).upper()
+    raw_val = item.get("raw") or "সংরক্ষিত নেই"
+    return (
+        "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
+        "┃   🔐 ACCESS DETAILS  ┃\n"
+        "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
+        f"• **Username:** `{uname}`\n"
+        f"• **Email:** `{email_addr}`\n"
+        f"• **Provider:** `{prov}`\n"
+        f"• **Access / Raw:** `{raw_val}`"
     )
 
 
 async def send_hotmail_section(target_message, uid: int):
     active_section[uid] = "hotmail"
     hotmail_items = [
-        (idx + 1, m)
-        for idx, m in enumerate(get_all_saved_mails())
-        if get_account_provider(m) == "hotmail"
+        m for m in get_all_saved_mails() if get_account_provider(m) == "hotmail"
     ]
 
     buttons = []
     row = []
-    for serial, item in hotmail_items[:16]:
-        label = f"#{serial} {item.get('username', 'Mail')}"[:24]
-        row.append(InlineKeyboardButton(label, callback_data=f"open_saved_{serial}"))
+    for item in hotmail_items[:16]:
+        uname = str(item.get("username") or "Mail")
+        label = f"⚡ {uname}"[:24]
+        row.append(InlineKeyboardButton(label, callback_data=f"codeu_{uname}"))
         if len(row) == 2:
             buttons.append(row)
             row = []
@@ -653,11 +778,11 @@ async def send_hotmail_section(target_message, uid: int):
     buttons.append([InlineKeyboardButton("🏠 Main Menu", callback_data="back_start")])
 
     text = (
-        "╭────────────────────────╮\n"
-        "│   📧 **HOTMAIL / OUTLOOK**   │\n"
-        "╰────────────────────────╯\n"
+        "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
+        "┃  📧 HOTMAIL / OUTLOOK  ┃\n"
+        "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
         "• **নতুন মেইল:** `email|refresh_token|client_id`\n"
-        "• **সেভ করা মেইল:** নিচের বাটনে চাপলেই OTP কার্ড আসবে।"
+        "• **সেভ করা মেইল:** নিচের ইউজারনেম বাটনে চাপলেই OTP কার্ড আসবে।"
     )
     await target_message.reply_text(text, reply_markup=InlineKeyboardMarkup(buttons), parse_mode="Markdown")
 
@@ -665,16 +790,15 @@ async def send_hotmail_section(target_message, uid: int):
 async def send_gmail_section(target_message, uid: int):
     active_section[uid] = "gmail"
     gmail_items = [
-        (idx + 1, m)
-        for idx, m in enumerate(get_all_saved_mails())
-        if get_account_provider(m) == "gmail"
+        m for m in get_all_saved_mails() if get_account_provider(m) == "gmail"
     ]
 
     buttons = []
     row = []
-    for serial, item in gmail_items[:16]:
-        label = f"#{serial} {item.get('username', 'Gmail')}"[:24]
-        row.append(InlineKeyboardButton(label, callback_data=f"switch_gmail_{serial}"))
+    for item in gmail_items[:16]:
+        uname = str(item.get("username") or "Gmail")
+        label = f"⚡ {uname}"[:24]
+        row.append(InlineKeyboardButton(label, callback_data=f"codeu_{uname}"))
         if len(row) == 2:
             buttons.append(row)
             row = []
@@ -685,11 +809,11 @@ async def send_gmail_section(target_message, uid: int):
     buttons.append([InlineKeyboardButton("🏠 Main Menu", callback_data="back_start")])
 
     text = (
-        "╭────────────────────────╮\n"
-        "│      ✉️ **GMAIL SECTION**      │\n"
-        "╰────────────────────────╯\n"
+        "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
+        "┃     ✉️ GMAIL SECTION    ┃\n"
+        "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
         f"• **সেভ করা Gmail:** **{len(gmail_items)}** টি\n"
-        "• সেভ করা অ্যাকাউন্টের বাটনে ক্লিক করে সরাসরি OTP আনুন।\n"
+        "• সেভ করা ইউজারনেমের বাটনে ক্লিক করে সরাসরি OTP আনুন।\n"
         "• নতুন অ্যাকাউন্ট যুক্ত করতে নিচের লিংক বাটনে চাপুন।"
     )
     await target_message.reply_text(text, reply_markup=InlineKeyboardMarkup(buttons), parse_mode="Markdown")
@@ -700,61 +824,66 @@ def format_saved_summary_text(mails: list) -> str:
     db_mode = "MongoDB Cloud" if MONGODB_URI else "Local JSON"
     if not mails:
         return (
-            "╭────────────────────────╮\n"
-            "│     📌 **SAVED ACCOUNTS**    │\n"
-            "╰────────────────────────╯\n"
+            "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
+            "┃   📂 SAVED ACCOUNTS  ┃\n"
+            "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
             f"• **Storage:** `{db_mode}`\n"
             "• **Total:** **0** | Hotmail: **0** | Gmail: **0**\n\n"
             "এখনও কোনো মেইল সেভ করা হয়নি।"
         )
 
     lines = [
-        "╭────────────────────────╮",
-        "│     📌 **SAVED ACCOUNTS**    │",
-        "╰────────────────────────╯",
+        "┏━━━━━━━━━━━━━━━━━━━━━━┓",
+        "┃   📂 SAVED ACCOUNTS  ┃",
+        "┗━━━━━━━━━━━━━━━━━━━━━━┛",
         f"• **Storage:** `{db_mode}`",
         f"• **Total:** **{total}** | Hotmail: **{h_cnt}** | Gmail: **{g_cnt}**",
-        "──────────────────────────",
+        "────────────────────────",
     ]
-    for idx, item in enumerate(mails, start=1):
+    for item in mails:
         prov_tag = "Gmail" if get_account_provider(item) == "gmail" else "Hotmail"
-        lines.append(f"`#{idx}` [{prov_tag}] `{item.get('username')}` → `{item.get('email')}`")
+        uname = item.get("username", "unknown")
+        addr = item.get("email", "N/A")
+        lines.append(f"• 👤 `{uname}` [{prov_tag}]")
+        lines.append(f"  └ ✉️ `{addr}`")
     lines.extend([
-        "──────────────────────────",
-        "• `/code <নম্বর>` — OTP দেখুন",
-        "• `/del <নম্বর>` — ডিলিট করুন",
+        "────────────────────────",
+        "• `/code <username>` — OTP কোড দেখুন",
+        "• `/del <username>` — ডিলিট করুন",
     ])
     return "\n".join(lines)
 
 
-async def open_saved_account_card(target_message, uid: int, serial: int):
-    mails = get_all_saved_mails()
-    if serial < 1 or serial > len(mails):
-        await target_message.reply_text("সেভ করা এই অ্যাকাউন্টটি পাওয়া যায়নি।")
+async def open_saved_account_by_username(target_message, uid: int, username: str):
+    item = get_mail_by_username(username)
+    if not item:
+        await target_message.reply_text(f"❌ `{username}` নামে কোনো সেভ করা অ্যাকাউন্ট পাওয়া যায়নি।", parse_mode="Markdown")
         return
 
-    item = mails[serial - 1]
+    uname = item.get("username", username)
     prov = get_account_provider(item)
     ok, reason, codes, platform = inspect_account_line(item.get("raw", ""), provider_hint=prov)
     email_addr = item.get("email", "")
 
     if not ok:
         await target_message.reply_text(
-            f"❌ `{email_addr}` (`{item.get('username')}`) — {reason}\nCode: ?",
+            f"❌ `{email_addr}` (`{uname}`) — {reason}\nCode: ?",
             parse_mode="Markdown",
         )
         return
 
-    rec_id = f"{uid}_saved_{serial}_{abs(hash(item.get('raw', ''))) % 100000}"
+    rec_id = f"{uid}_saved_{uname}_{abs(hash(item.get('raw', ''))) % 100000}"
     temp_records[rec_id] = {
         "email": email_addr,
         "raw": item.get("raw", ""),
         "codes": codes,
         "platform": platform,
         "provider": prov,
+        "username": uname,
+        "saved": True,
     }
-    card_text = format_mail_card(email_addr, codes, platform)
-    keyboard = build_mail_keyboard(rec_id)
+    card_text = format_mail_card(email_addr, codes, platform, username=uname)
+    keyboard = build_saved_mail_keyboard(rec_id, uname)
     card_msg = await target_message.reply_text(card_text, reply_markup=keyboard, parse_mode="Markdown")
     message_to_rec_id[card_msg.message_id] = rec_id
 
@@ -773,14 +902,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     total, h_cnt, g_cnt = get_saved_counts(mails)
 
     await update.message.reply_text(
-        "╭────────────────────────╮\n"
-        "│      🤖 **MAIL GUARD BOT**     │\n"
-        "╰────────────────────────╯\n"
+        "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
+        "┃   🛡️ MAIL GUARD BOT   ┃\n"
+        "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
         f"• **Saved:** **{total}** (Gmail: **{g_cnt}** | Hotmail: **{h_cnt}**)\n"
-        "──────────────────────────\n"
-        "• `/saved` — সেভ করা লিস্ট\n"
-        "• `/code <নম্বর>` — OTP কোড আনুন\n"
-        "• `/del <নম্বর>` — মেইল ডিলিট করুন\n"
+        "────────────────────────\n"
+        "• `/saved` — সেভ করা ইউজারনেম ও মেইল\n"
+        "• `/code <username>` — OTP কোড আনুন\n"
+        "• `/del <username>` — মেইল ডিলিট করুন\n"
         "• `/check` — সব মেইল চেক করুন",
         reply_markup=build_start_keyboard(),
         parse_mode="Markdown",
@@ -845,7 +974,11 @@ async def cmd_saved(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     mails = get_all_saved_mails()
-    await update.message.reply_text(format_saved_summary_text(mails), parse_mode="Markdown")
+    await update.message.reply_text(
+        format_saved_summary_text(mails),
+        reply_markup=build_saved_list_keyboard(mails),
+        parse_mode="Markdown",
+    )
 
 
 async def cmd_del(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -853,22 +986,20 @@ async def cmd_del(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
         return
     if not context.args:
-        await update.message.reply_text("ব্যবহার: /del <সিরিয়াল নম্বর> (যেমন `/del 1`)", parse_mode="Markdown")
+        await update.message.reply_text("ব্যবহার: `/del <username>` (যেমন `/del x1`)", parse_mode="Markdown")
         return
 
-    arg = context.args[0].replace("#", "").strip()
-    if not arg.isdigit():
-        await update.message.reply_text("সঠিক সিরিয়াল নম্বর দিন (যেমন `/del 1`)", parse_mode="Markdown")
-        return
+    arg = " ".join(context.args).strip()
+    removed_item = remove_saved_mail_by_username(arg)
+    if not removed_item and arg.replace("#", "").isdigit():
+        removed_item = remove_saved_mail_by_index(int(arg.replace("#", "")))
 
-    idx = int(arg)
-    removed_item = remove_saved_mail_by_index(idx)
     if not removed_item:
-        await update.message.reply_text(f"#{idx} নম্বরে কোনো সেভ করা মেইল নেই।")
+        await update.message.reply_text(f"⚠️ `{arg}` নামে কোনো সেভ করা মেইল পাওয়া যায়নি।", parse_mode="Markdown")
         return
 
     await update.message.reply_text(
-        f"🗑️ রিমুভ করা হয়েছে: `#{idx}` | `{removed_item.get('username')}` (`{removed_item.get('email')}`)",
+        f"🗑️ রিমুভ করা হয়েছে: `{removed_item.get('username')}` (`{removed_item.get('email')}`)",
         parse_mode="Markdown",
     )
 
@@ -878,43 +1009,49 @@ async def cmd_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
         return
     if not context.args:
-        await update.message.reply_text("ব্যবহার: `/code <নম্বর বা ইউজারনেম>` (যেমন `/code 1`)", parse_mode="Markdown")
+        await update.message.reply_text("ব্যবহার: `/code <username>` (যেমন `/code x1`)", parse_mode="Markdown")
         return
 
-    mails = get_all_saved_mails()
-    query_str = " ".join(context.args).replace("#", "").strip()
+    query_str = " ".join(context.args).strip()
+    target = get_mail_by_username(query_str)
 
-    target = None
-    if query_str.isdigit():
-        pos = int(query_str)
+    if not target and query_str.replace("#", "").isdigit():
+        mails = get_all_saved_mails()
+        pos = int(query_str.replace("#", ""))
         if 1 <= pos <= len(mails):
             target = mails[pos - 1]
-    else:
-        for item in mails:
-            if (
-                str(item.get("username", "")).lower() == query_str.lower()
-                or str(item.get("email", "")).lower() == query_str.lower()
-            ):
-                target = item
-                break
 
     if not target:
-        await update.message.reply_text("সেভ করা মেইলের মধ্যে এটি পাওয়া যায়নি। `/saved` দিয়ে লিস্ট দেখুন।", parse_mode="Markdown")
+        await update.message.reply_text(
+            f"❌ `{query_str}` নামে কোনো সেভ করা মেইল পাওয়া যায়নি। `/saved` দিয়ে লিস্ট দেখুন।",
+            parse_mode="Markdown",
+        )
         return
 
+    uname = target.get("username", query_str)
     email_addr = target.get("email", "")
     prov = get_account_provider(target)
     ok, reason, codes, platform = inspect_account_line(target.get("raw", ""), provider_hint=prov)
     if not ok:
-        await update.message.reply_text(f"❌ `{email_addr}` — {reason}\nCode: ?", parse_mode="Markdown")
+        await update.message.reply_text(f"❌ `{email_addr}` (`{uname}`) — {reason}\nCode: ?", parse_mode="Markdown")
         return
 
-    code_val = f"`{codes[0]}`" if codes else "?"
-    plat_val = platform if codes and platform else "?"
-    await update.message.reply_text(
-        f"📧 `{email_addr}` (`{target.get('username')}`)\nCode: {code_val}\nPlatform: {plat_val}",
+    rec_id = f"{update.effective_user.id}_cmd_{uname}_{abs(hash(target.get('raw', ''))) % 100000}"
+    temp_records[rec_id] = {
+        "email": email_addr,
+        "raw": target.get("raw", ""),
+        "codes": codes,
+        "platform": platform,
+        "provider": prov,
+        "username": uname,
+        "saved": True,
+    }
+    card_msg = await update.message.reply_text(
+        format_mail_card(email_addr, codes, platform, username=uname),
+        reply_markup=build_saved_mail_keyboard(rec_id, uname),
         parse_mode="Markdown",
     )
+    message_to_rec_id[card_msg.message_id] = rec_id
 
 
 async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -929,15 +1066,15 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     alerts = []
     alive = []
-    for idx, item in enumerate(mails, start=1):
+    for item in mails:
         email_addr = item.get("email", "")
         prov = get_account_provider(item)
+        uname = item.get("username", "unknown")
         ok, reason, _, _ = inspect_account_line(item.get("raw", ""), provider_hint=prov)
         if not ok:
-            uname = item.get("username", "unknown")
-            alerts.append(f"⚠️ #{idx} (`{uname}`) — নষ্ট (`{email_addr}`) — {reason}")
+            alerts.append(f"⚠️ `{uname}` — নষ্ট (`{email_addr}`) — {reason}")
         else:
-            alive.append(f"✅ #{idx} | `{item.get('username')}` (`{email_addr}`) — সচল")
+            alive.append(f"✅ `{uname}` (`{email_addr}`) — সচল")
 
     msg = ""
     if alerts:
@@ -958,6 +1095,8 @@ async def refresh_record_in_place(rec_id: str, context: ContextTypes.DEFAULT_TYP
 
     email_addr = rec["email"]
     prov = rec.get("provider")
+    uname = rec.get("username")
+    is_saved = bool(rec.get("saved"))
     ok, reason, codes, platform = inspect_account_line(rec["raw"], provider_hint=prov)
     if not ok:
         try:
@@ -968,8 +1107,8 @@ async def refresh_record_in_place(rec_id: str, context: ContextTypes.DEFAULT_TYP
 
     rec["codes"] = codes
     rec["platform"] = platform
-    card_text = format_mail_card(email_addr, codes, platform)
-    keyboard = build_mail_keyboard(rec_id)
+    card_text = format_mail_card(email_addr, codes, platform, username=uname)
+    keyboard = build_saved_mail_keyboard(rec_id, uname) if (is_saved and uname) else build_unsaved_mail_keyboard(rec_id)
 
     try:
         await target_msg.edit_text(card_text, reply_markup=keyboard, parse_mode="Markdown")
@@ -1009,6 +1148,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         mails = get_all_saved_mails()
         await query.message.reply_text(
             format_saved_summary_text(mails),
+            reply_markup=build_saved_list_keyboard(mails),
             parse_mode="Markdown",
         )
 
@@ -1018,19 +1158,19 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text("চেক করার মতো কোনো সেভ করা মেইল নেই।")
             return
         lines = []
-        for idx, item in enumerate(mails, start=1):
+        for item in mails:
             ok, reason, _, _ = inspect_account_line(item.get("raw", ""), provider_hint=get_account_provider(item))
             status_txt = "সচল" if ok else f"নষ্ট ({reason})"
-            lines.append(f"{'✅' if ok else '⚠️'} #{idx} | `{item.get('username')}` (`{item.get('email')}`) — {status_txt}")
+            lines.append(f"{'✅' if ok else '⚠️'} `{item.get('username')}` (`{item.get('email')}`) — {status_txt}")
         await query.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
     elif data == "gmail_auth_link":
         if AUTH_SERVER_URL:
             login_link = f"{AUTH_SERVER_URL}/login?uid={uid}"
             await query.message.reply_text(
-                "╭────────────────────────╮\n"
-                "│     🔗 **GMAIL LOGIN LINK**    │\n"
-                "╰────────────────────────╯\n"
+                "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
+                "┃   🔗 GMAIL LOGIN LINK ┃\n"
+                "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
                 f"{login_link}\n\n"
                 "১. লিংকে গিয়ে Google অ্যাকাউন্ট লগইন বা সিলেক্ট করুন।\n"
                 "২. অনুমতি দিলে ডাটাবেসে সেভ হবে এবং বটে মেসেজ আসবে।",
@@ -1053,11 +1193,26 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             disable_web_page_preview=True,
         )
 
-    elif data.startswith("switch_gmail_") or data.startswith("open_saved_"):
-        prefix = "switch_gmail_" if data.startswith("switch_gmail_") else "open_saved_"
-        s_str = data.replace(prefix, "", 1)
-        if s_str.isdigit():
-            await open_saved_account_card(query.message, uid, int(s_str))
+    elif data.startswith("codeu_"):
+        uname = data.replace("codeu_", "", 1).strip()
+        if uname:
+            await open_saved_account_by_username(query.message, uid, uname)
+
+    elif data.startswith("acc_"):
+        uname = data.replace("acc_", "", 1).strip()
+        item = get_mail_by_username(uname)
+        if not item:
+            await query.message.reply_text(f"❌ `{uname}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি।", parse_mode="Markdown")
+            return
+        await query.message.reply_text(format_access_details_card(item), parse_mode="Markdown")
+
+    elif data.startswith("delu_"):
+        uname = data.replace("delu_", "", 1).strip()
+        removed = remove_saved_mail_by_username(uname)
+        if removed:
+            await query.edit_message_text(f"🗑️ `{uname}` ডিলিট করা হয়েছে।", parse_mode="Markdown")
+        else:
+            await query.message.reply_text(f"⚠️ `{uname}` ডিলিট করা যায়নি বা পাওয়া যায়নি।", parse_mode="Markdown")
 
     elif data.startswith("save_"):
         rec_id = data.replace("save_", "", 1)
@@ -1067,7 +1222,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         awaiting_username[uid] = rec
         await query.message.reply_text(
-            f"মেইল `{rec['email']}` সেভ করার জন্য একটি **ইউজারনেম** লিখে পাঠান:",
+            f"মেইল `{rec['email']}` সেভ করার জন্য একটি **ইউজারনেম** লিখে পাঠান (যেমন: `x1`):",
             parse_mode="Markdown",
         )
 
@@ -1107,23 +1262,32 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         rec = awaiting_username.pop(uid)
         username_label = text.replace("\n", " ").strip()
         provider_val = rec.get("provider") or ("gmail" if rec["email"].lower().endswith("@gmail.com") else "hotmail")
-        serial = add_saved_mail({
+        add_saved_mail({
             "username": username_label,
             "email": rec["email"],
             "provider": provider_val,
             "raw": rec["raw"],
             "saved_by": uid,
         })
-        await update.message.reply_text(
-            "╭────────────────────────╮\n"
-            "│      ✅ **SAVED IN DB**      │\n"
-            "╰────────────────────────╯\n"
-            f"• **Serial:** `#{serial}`\n"
+        rec["username"] = username_label
+        rec["saved"] = True
+        rec_id = f"{uid}_saved_{username_label}_{abs(hash(rec['raw'])) % 100000}"
+        temp_records[rec_id] = rec
+
+        saved_msg = await update.message.reply_text(
+            "┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
+            "┃     ✅ SAVED IN DB     ┃\n"
+            "┗━━━━━━━━━━━━━━━━━━━━━━┛\n"
             f"• **Username:** `{username_label}`\n"
             f"• **Type:** `{provider_val}`\n"
-            f"• **Email:** `{rec['email']}`",
+            f"• **Email:** `{rec['email']}`\n"
+            "────────────────────────\n"
+            f"• `/code {username_label}` — OTP কোড দেখুন\n"
+            f"• `/del {username_label}` — ডিলিট করুন",
+            reply_markup=build_saved_mail_keyboard(rec_id, username_label),
             parse_mode="Markdown",
         )
+        message_to_rec_id[saved_msg.message_id] = rec_id
         return
 
     if uid in awaiting_gmail_auth:
@@ -1156,10 +1320,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "codes": codes,
                 "platform": platform,
                 "provider": "gmail",
+                "saved": False,
             }
             card_msg = await update.message.reply_text(
                 format_mail_card(gmail_addr, codes, platform),
-                reply_markup=build_mail_keyboard(rec_id),
+                reply_markup=build_unsaved_mail_keyboard(rec_id),
                 parse_mode="Markdown",
             )
             message_to_rec_id[card_msg.message_id] = rec_id
@@ -1202,10 +1367,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "codes": codes,
         "platform": platform,
         "provider": provider_val,
+        "saved": False,
     }
 
     card_text = format_mail_card(email_addr, codes, platform)
-    keyboard = build_mail_keyboard(rec_id)
+    keyboard = build_unsaved_mail_keyboard(rec_id)
 
     card_msg = await update.message.reply_text(
         card_text,
