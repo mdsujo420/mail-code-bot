@@ -97,9 +97,9 @@ TRIAL_NOTICE_DAY = 6
 
 DATA_DIR = Path("data")
 USERS_FILE = DATA_DIR / "access_users.json"
-SAVED_FILE = DATA_DIR / "saved_mails.json"
 PENDING_FILE = DATA_DIR / "pending_items.json"
 SUBS_FILE = DATA_DIR / "subscriptions.json"
+USER_DATA_ROOT = DATA_DIR / "users"
 
 awaiting_username = {}
 awaiting_edit_username = {}
@@ -151,12 +151,27 @@ def get_subs_collection():
     return db["user_subscriptions"] if db is not None else None
 
 
+def get_user_dir(user_id: int) -> Path:
+    return USER_DATA_ROOT / str(int(user_id))
+
+
+def get_user_saved_file(user_id: int) -> Path:
+    return get_user_dir(user_id) / "saved_mails.json"
+
+
+def ensure_user_saved_file(user_id: int):
+    udir = get_user_dir(user_id)
+    udir.mkdir(parents=True, exist_ok=True)
+    ufile = get_user_saved_file(user_id)
+    if not ufile.exists():
+        ufile.write_text(json.dumps({"mails": []}, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
 def ensure_files():
     DATA_DIR.mkdir(exist_ok=True)
+    USER_DATA_ROOT.mkdir(parents=True, exist_ok=True)
     if not USERS_FILE.exists():
         USERS_FILE.write_text(json.dumps({"allowed_users": []}, indent=2), encoding="utf-8")
-    if not SAVED_FILE.exists():
-        SAVED_FILE.write_text(json.dumps({"mails": []}, indent=2), encoding="utf-8")
     if not PENDING_FILE.exists():
         PENDING_FILE.write_text(json.dumps({"last_checked": []}, indent=2), encoding="utf-8")
     if not SUBS_FILE.exists():
@@ -174,10 +189,30 @@ def load_json(path: Path, default):
 
 def save_json(path: Path, data):
     ensure_files()
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     content = json.dumps(data, indent=2, ensure_ascii=False)
     tmp_path.write_text(content, encoding="utf-8")
     tmp_path.replace(path)
+
+
+def load_user_mails_file(user_id: int) -> list:
+    ensure_user_saved_file(user_id)
+    ufile = get_user_saved_file(user_id)
+    try:
+        data = json.loads(ufile.read_text(encoding="utf-8"))
+        mails = data.get("mails", [])
+        return [dict(m, saved_by=int(user_id)) for m in mails if isinstance(m, dict)]
+    except Exception as e:
+        logger.warning(f"Failed to read user file {ufile}: {e}")
+        return []
+
+
+def save_user_mails_file(user_id: int, mails: list):
+    ensure_user_saved_file(user_id)
+    ufile = get_user_saved_file(user_id)
+    clean_mails = [dict(m, saved_by=int(user_id)) for m in mails if isinstance(m, dict)]
+    save_json(ufile, {"mails": clean_mails})
 
 
 def get_plan_usd_price(plan_key: str) -> float:
@@ -307,79 +342,78 @@ def get_account_provider(item: dict | None = None) -> str:
 
 
 def get_all_saved_mails(owner_id: int | None = None) -> list:
-    query = {"saved_by": int(owner_id)} if owner_id is not None else {}
+    if owner_id is None:
+        return []
+    uid = int(owner_id)
     col = get_mails_collection()
     if col is not None:
         try:
-            return list(col.find(query, {"_id": 0}))
+            docs = list(col.find({"saved_by": uid}, {"_id": 0}))
+            if docs:
+                return docs
         except Exception as e:
-            logger.warning(f"MongoDB read failed, using JSON fallback: {e}")
-    saved_data = load_json(SAVED_FILE, {"mails": []})
-    mails = saved_data.get("mails", [])
-    if owner_id is not None:
-        return [m for m in mails if m.get("saved_by") == int(owner_id)]
-    return mails
+            logger.warning(f"MongoDB read failed, using user file fallback: {e}")
+    return load_user_mails_file(uid)
 
 
-def get_hotmail_saved_mails(all_mails: list | None = None) -> list:
-    mails = all_mails if all_mails is not None else get_all_saved_mails()
+def get_hotmail_saved_mails(all_mails: list | None = None, owner_id: int | None = None) -> list:
+    mails = all_mails if all_mails is not None else (get_all_saved_mails(owner_id=owner_id) if owner_id is not None else [])
     return [m for m in mails if get_account_provider(m) != "gmail"]
 
 
-def get_gmail_saved_mails(all_mails: list | None = None) -> list:
-    mails = all_mails if all_mails is not None else get_all_saved_mails()
+def get_gmail_saved_mails(all_mails: list | None = None, owner_id: int | None = None) -> list:
+    mails = all_mails if all_mails is not None else (get_all_saved_mails(owner_id=owner_id) if owner_id is not None else [])
     return [m for m in mails if get_account_provider(m) == "gmail"]
 
 
 def delete_user_saved_mails(user_id: int) -> int:
+    uid = int(user_id)
     col = get_mails_collection()
     deleted_count = 0
     if col is not None:
         try:
-            res = col.delete_many({"saved_by": int(user_id)})
+            res = col.delete_many({"saved_by": uid})
             deleted_count = max(deleted_count, res.deleted_count)
         except Exception as e:
             logger.warning(f"MongoDB delete user mails failed: {e}")
 
-    saved_data = load_json(SAVED_FILE, {"mails": []})
-    mails = saved_data.get("mails", [])
-    kept = [m for m in mails if m.get("saved_by") != int(user_id)]
-    removed = len(mails) - len(kept)
-    if removed > 0:
-        saved_data["mails"] = kept
-        save_json(SAVED_FILE, saved_data)
-        deleted_count = max(deleted_count, removed)
+    existing_user_mails = load_user_mails_file(uid)
+    if existing_user_mails:
+        deleted_count = max(deleted_count, len(existing_user_mails))
+        save_user_mails_file(uid, [])
     return deleted_count
 
 
-def get_mail_by_username(username: str):
+def get_mail_by_username(username: str, owner_id: int):
     uname = (username or "").strip()
+    uid = int(owner_id)
     if not uname:
         return None
     col = get_mails_collection()
     if col is not None:
         try:
-            doc = col.find_one({"username": uname}, {"_id": 0})
+            doc = col.find_one({"saved_by": uid, "username": uname}, {"_id": 0})
             if doc:
                 return doc
             doc_ci = col.find_one(
-                {"username": {"$regex": f"^{re.escape(uname)}$", "$options": "i"}},
+                {"saved_by": uid, "username": {"$regex": f"^{re.escape(uname)}$", "$options": "i"}},
                 {"_id": 0},
             )
             if doc_ci:
                 return doc_ci
         except Exception as e:
-            logger.warning(f"MongoDB lookup by username failed, using JSON fallback: {e}")
+            logger.warning(f"MongoDB lookup by username failed, using user file fallback: {e}")
 
-    for item in get_all_saved_mails():
+    for item in load_user_mails_file(uid):
         if str(item.get("username", "")).lower() == uname.lower():
             return item
     return None
 
 
-def update_username_in_db(old_username: str, new_username: str):
+def update_username_in_db(old_username: str, new_username: str, owner_id: int):
     old_u = (old_username or "").strip()
     new_u = (new_username or "").strip()
+    uid = int(owner_id)
     if not old_u or not new_u:
         return None
 
@@ -387,19 +421,18 @@ def update_username_in_db(old_username: str, new_username: str):
     col = get_mails_collection()
     if col is not None:
         try:
-            doc = col.find_one({"username": old_u}) or col.find_one(
-                {"username": {"$regex": f"^{re.escape(old_u)}$", "$options": "i"}}
+            doc = col.find_one({"saved_by": uid, "username": old_u}) or col.find_one(
+                {"saved_by": uid, "username": {"$regex": f"^{re.escape(old_u)}$", "$options": "i"}}
             )
             if doc:
                 col.update_one({"_id": doc["_id"]}, {"$set": {"username": new_u}})
                 doc["username"] = new_u
                 doc.pop("_id", None)
-                updated_doc = doc
+                updated_doc = dict(doc)
         except Exception as e:
-            logger.warning(f"MongoDB username update failed, using JSON fallback: {e}")
+            logger.warning(f"MongoDB username update failed, using user file fallback: {e}")
 
-    saved_data = load_json(SAVED_FILE, {"mails": []})
-    mails = saved_data.get("mails", [])
+    mails = load_user_mails_file(uid)
     changed = False
     for m in mails:
         if str(m.get("username", "")).lower() == old_u.lower():
@@ -408,49 +441,50 @@ def update_username_in_db(old_username: str, new_username: str):
                 updated_doc = dict(m)
             changed = True
     if changed:
-        saved_data["mails"] = mails
-        save_json(SAVED_FILE, saved_data)
+        save_user_mails_file(uid, mails)
 
     return updated_doc
 
 
-def add_saved_mail(item: dict) -> int:
+def add_saved_mail(item: dict, owner_id: int) -> int:
+    uid = int(owner_id)
     uname = (item.get("username") or "").strip()
+    record = dict(item)
+    record["saved_by"] = uid
+
     col = get_mails_collection()
     if col is not None:
         try:
             existing = None
             if uname:
-                existing = col.find_one({"username": uname})
-            if not existing and item.get("email"):
-                existing = col.find_one({"email": item.get("email")})
+                existing = col.find_one({"saved_by": uid, "username": uname})
+            if not existing and record.get("email"):
+                existing = col.find_one({"saved_by": uid, "email": record.get("email")})
             if existing:
-                col.update_one({"_id": existing["_id"]}, {"$set": dict(item)})
+                col.update_one({"_id": existing["_id"]}, {"$set": record})
             else:
-                col.insert_one(dict(item))
-            return col.count_documents({})
+                col.insert_one(record)
         except Exception as e:
-            logger.warning(f"MongoDB insert failed, using JSON fallback: {e}")
+            logger.warning(f"MongoDB insert failed, using user file fallback: {e}")
 
-    saved_data = load_json(SAVED_FILE, {"mails": []})
-    mails = saved_data.get("mails", [])
+    mails = load_user_mails_file(uid)
     replaced = False
     for idx, m in enumerate(mails):
         if (uname and str(m.get("username", "")).lower() == uname.lower()) or (
-            item.get("email") and m.get("email") == item.get("email")
+            record.get("email") and m.get("email") == record.get("email")
         ):
-            mails[idx] = dict(item)
+            mails[idx] = record
             replaced = True
             break
     if not replaced:
-        mails.append(dict(item))
-    saved_data["mails"] = mails
-    save_json(SAVED_FILE, saved_data)
+        mails.append(record)
+    save_user_mails_file(uid, mails)
     return len(mails)
 
 
-def remove_saved_mail_by_username(username: str):
+def remove_saved_mail_by_username(username: str, owner_id: int):
     uname = (username or "").strip()
+    uid = int(owner_id)
     if not uname:
         return None
 
@@ -458,70 +492,61 @@ def remove_saved_mail_by_username(username: str):
     col = get_mails_collection()
     if col is not None:
         try:
-            doc = col.find_one({"username": uname}) or col.find_one(
-                {"username": {"$regex": f"^{re.escape(uname)}$", "$options": "i"}}
+            doc = col.find_one({"saved_by": uid, "username": uname}) or col.find_one(
+                {"saved_by": uid, "username": {"$regex": f"^{re.escape(uname)}$", "$options": "i"}}
             )
             if doc:
                 col.delete_one({"_id": doc["_id"]})
                 doc.pop("_id", None)
-                removed_doc = doc
+                removed_doc = dict(doc)
         except Exception as e:
-            logger.warning(f"MongoDB delete by username failed, using JSON fallback: {e}")
+            logger.warning(f"MongoDB delete by username failed, using user file fallback: {e}")
 
-    saved_data = load_json(SAVED_FILE, {"mails": []})
-    mails = saved_data.get("mails", [])
+    mails = load_user_mails_file(uid)
     kept = []
     for m in mails:
         if str(m.get("username", "")).lower() == uname.lower():
             if removed_doc is None:
-                removed_doc = m
+                removed_doc = dict(m)
         else:
             kept.append(m)
     if len(kept) != len(mails):
-        saved_data["mails"] = kept
-        save_json(SAVED_FILE, saved_data)
+        save_user_mails_file(uid, kept)
 
     return removed_doc
 
 
-def remove_saved_mail_by_index(index_1_based: int):
-    col = get_mails_collection()
-    if col is not None:
-        try:
-            docs = list(col.find({}))
-            if index_1_based < 1 or index_1_based > len(docs):
-                return None
-            target = docs[index_1_based - 1]
-            col.delete_one({"_id": target["_id"]})
-            target.pop("_id", None)
-            return target
-        except Exception as e:
-            logger.warning(f"MongoDB delete failed, using JSON fallback: {e}")
-
-    saved_data = load_json(SAVED_FILE, {"mails": []})
-    mails = saved_data.get("mails", [])
+def remove_saved_mail_by_index(index_1_based: int, owner_id: int):
+    uid = int(owner_id)
+    mails = load_user_mails_file(uid)
     if index_1_based < 1 or index_1_based > len(mails):
         return None
     removed = mails.pop(index_1_based - 1)
-    saved_data["mails"] = mails
-    save_json(SAVED_FILE, saved_data)
+    save_user_mails_file(uid, mails)
+
+    col = get_mails_collection()
+    if col is not None and removed.get("email"):
+        try:
+            col.delete_many({"saved_by": uid, "email": removed.get("email")})
+        except Exception as e:
+            logger.warning(f"MongoDB delete by index failed: {e}")
     return removed
 
 
-def remove_saved_mail_by_email(email_addr: str):
+def remove_saved_mail_by_email(email_addr: str, owner_id: int):
+    uid = int(owner_id)
     col = get_mails_collection()
     if col is not None:
         try:
-            col.delete_many({"email": email_addr})
-            return
+            col.delete_many({"saved_by": uid, "email": email_addr})
         except Exception as e:
             logger.warning(f"MongoDB delete by email failed: {e}")
 
-    saved_data = load_json(SAVED_FILE, {"mails": []})
-    before_len = len(saved_data.get("mails", []))
-    saved_data["mails"] = [m for m in saved_data.get("mails", []) if m.get("email") != email_addr]
-    if len(saved_data["mails"]) < before_len:
-        save_json(SAVED_FILE, saved_data)
+    mails = load_user_mails_file(uid)
+    before_len = len(mails)
+    kept = [m for m in mails if m.get("email") != email_addr]
+    if len(kept) < before_len:
+        save_user_mails_file(uid, kept)
 
 
 def is_authorized(user_id: int) -> bool:
@@ -1108,12 +1133,12 @@ def format_commands_help_card(user=None, is_admin: bool = False) -> str:
         "━━━━━━━━━━━━━━━━━━━━\n"
         "• `/start` — মেইন মেনু চালু করে\n"
         "• `/plans` — Free, 7-Day Trial ও Premium প্ল্যান দেখায়\n"
-        "• `/stats` — বট ও প্ল্যানের স্ট্যাটাস দেখায়\n"
-        "• `/saved` — সেভ করা মেইল দেখায়\n"
-        "• `/code <user>` — সেভ মেইলের OTP আনে (`/code x1`)\n"
-        "• `/edituser <old> <new>` — ইউজারনেম বদলায়\n"
-        "• `/del <user>` — সেভ মেইল ডিলিট করে\n"
-        "• `/check` — সেভ মেইল সচল কি না চেক করে\n"
+        "• `/stats` — আপনার নিজস্ব প্ল্যান ও মেইল কাউন্টার দেখায়\n"
+        "• `/saved` — আপনার নিজস্ব সেভ করা মেইল দেখায়\n"
+        "• `/code <user>` — আপনার সেভ মেইলের OTP আনে (`/code x1`)\n"
+        "• `/edituser <old> <new>` — আপনার ইউজারনেম বদলায়\n"
+        "• `/del <user>` — আপনার সেভ মেইল ডিলিট করে\n"
+        "• `/check` — আপনার সেভ মেইল সচল কি না চেক করে\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "**কোনো প্রয়োজন বা দরকার হলে এখানে নক দিন।**"
     )
@@ -1148,7 +1173,7 @@ def format_main_menu_card(user_id: int, total: int, title: str = "MAIL GUARD PRO
         f"• **Active Plan:** `{plan_badge}`\n"
         f"• **Help Line:** `{uname_disp}`\n"
         f"• **USD Rate:** `1$ = {USD_RATE:g} ৳`\n"
-        f"• **Saved Mails:** **{total}** টি\n"
+        f"• **Your Saved Mails:** **{total}** টি\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "• **Hotmail/Outlook:** `mail|refresh_token|client_id`\n"
         "• **Gmail:** `user@gmail.com|app_password`\n"
@@ -1229,10 +1254,10 @@ def format_hotmail_hub_card(total_hotmail: int, user_id: int) -> str:
         "📧 **HOTMAIL / OUTLOOK**\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"• **Plan:** `{plan_info['label']}`\n"
-        f"• **Saved Mail:** **{total_hotmail}** টি\n"
+        f"• **Your Saved Mail:** **{total_hotmail}** টি\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "• **Bulk Mail:** একসাথে অনেক মেইল দিয়ে OTP দেখুন\n"
-        "• **Single Mail:** সেভ মেইল বা One Time Use দিয়ে কাজ করুন"
+        "• **Single Mail:** আপনার সেভ মেইল বা One Time Use দিয়ে কাজ করুন"
     )
 
 
@@ -1240,7 +1265,7 @@ def format_gmail_section_card(gmail_mails: list) -> str:
     lines = [
         "✉️ **GMAIL**",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"• **Saved Gmail:** **{len(gmail_mails)}** টি",
+        f"• **Your Saved Gmail:** **{len(gmail_mails)}** টি",
         "━━━━━━━━━━━━━━━━━━━━",
         "• ফরম্যাট: `user@gmail.com|app_password`",
     ]
@@ -1257,7 +1282,7 @@ def format_single_mail_section_card(hotmail_mails: list) -> str:
     lines = [
         "✉️ **SINGLE MAIL**",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"• **Saved Mail:** **{len(hotmail_mails)}** টি",
+        f"• **Your Saved Mail:** **{len(hotmail_mails)}** টি",
         "━━━━━━━━━━━━━━━━━━━━",
     ]
     if hotmail_mails:
@@ -1266,7 +1291,7 @@ def format_single_mail_section_card(hotmail_mails: list) -> str:
             addr = item.get("email", "N/A")
             lines.append(f"• 👤 `{uname}` — `{addr}`")
     else:
-        lines.append("• কোনো সেভ করা মেইল নেই।")
+        lines.append("• আপনার কোনো সেভ করা মেইল নেই।")
     lines.extend([
         "━━━━━━━━━━━━━━━━━━━━",
         "• সেভ করা মেইলের বাটনে চাপুন বা মেইল পাঠিয়ে **Save** করুন।",
@@ -1533,7 +1558,7 @@ async def send_hotmail_hub(target_message, uid: int):
         )
         return
     active_section[uid] = "hotmail_hub"
-    hotmail_mails = get_hotmail_saved_mails()
+    hotmail_mails = get_hotmail_saved_mails(owner_id=uid)
     await target_message.reply_text(
         format_hotmail_hub_card(len(hotmail_mails), uid),
         reply_markup=build_hotmail_hub_keyboard(uid),
@@ -1550,7 +1575,7 @@ async def send_gmail_section(target_message, uid: int):
         )
         return
     active_section[uid] = "gmail"
-    gmail_mails = get_gmail_saved_mails()
+    gmail_mails = get_gmail_saved_mails(owner_id=uid)
     kb = build_saved_list_keyboard(gmail_mails)
     await target_message.reply_text(
         format_gmail_section_card(gmail_mails),
@@ -1568,7 +1593,7 @@ async def send_single_mail_section(target_message, uid: int):
         )
         return
     active_section[uid] = "single"
-    hotmail_mails = get_hotmail_saved_mails()
+    hotmail_mails = get_hotmail_saved_mails(owner_id=uid)
     await target_message.reply_text(
         format_single_mail_section_card(hotmail_mails),
         reply_markup=build_single_mail_section_keyboard(hotmail_mails),
@@ -1603,22 +1628,22 @@ async def send_bulk_section(target_message, uid: int):
 
 def format_saved_summary_text(mails: list) -> str:
     total = len(mails)
-    db_mode = "MongoDB Cloud" if MONGODB_URI else "Local JSON"
+    db_mode = "Per-User File + MongoDB" if MONGODB_URI else "Per-User Private File"
     if not mails:
         return (
             "📂 **SAVED ACCOUNTS**\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             f"• **Storage:** `{db_mode}`\n"
-            "• **Total Mail:** **0** টি\n"
+            "• **Your Mail:** **0** টি\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "কোনো মেইল সেভ করা নেই।"
+            "আপনার কোনো মেইল সেভ করা নেই।"
         )
 
     lines = [
         "📂 **SAVED ACCOUNTS**",
         "━━━━━━━━━━━━━━━━━━━━",
         f"• **Storage:** `{db_mode}`",
-        f"• **Total Mail:** **{total}** টি",
+        f"• **Your Mail:** **{total}** টি",
         "━━━━━━━━━━━━━━━━━━━━",
     ]
     for item in mails:
@@ -1635,10 +1660,10 @@ def format_saved_summary_text(mails: list) -> str:
 
 
 async def open_saved_account_by_username(target_message, uid: int, username: str):
-    item = get_mail_by_username(username)
+    item = get_mail_by_username(username, owner_id=uid)
     if not item:
         await target_message.reply_text(
-            f"❌ `{username}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি। `/saved` লিখে সেভ করা ইউজারনেম দেখুন।",
+            f"❌ আপনার আইডিতে `{username}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি। `/saved` লিখে আপনার সেভ করা ইউজারনেম দেখুন।",
             parse_mode="Markdown",
         )
         return
@@ -1663,6 +1688,7 @@ async def open_saved_account_by_username(target_message, uid: int, username: str
         "platform": platform,
         "provider": prov,
         "username": uname,
+        "owner_id": uid,
         "saved": True,
         "one_time": False,
     }
@@ -1820,6 +1846,7 @@ async def process_bulk_input(update: Update, uid: int, raw_text: str):
             "codes": codes,
             "platform": platform,
             "provider": prov,
+            "owner_id": uid,
         }
 
         if not ok:
@@ -1839,11 +1866,11 @@ async def process_bulk_input(update: Update, uid: int, raw_text: str):
         message_to_rec_id[card_msg.message_id] = f"bulk:{bulk_id}"
 
 
-async def refresh_bulk_in_place(bulk_id: str, target_msg):
+async def refresh_bulk_in_place(bulk_id: str, target_msg, requester_uid: int):
     rec = bulk_records.get(bulk_id)
-    if not rec:
+    if not rec or rec.get("owner_id") != requester_uid:
         try:
-            await target_msg.edit_text("🗑️ এই বাল্ক রেকর্ডটি মুছে ফেলা হয়েছে।", parse_mode="Markdown")
+            await target_msg.edit_text("🗑️ এই বাল্ক রেকর্ডটি পাওয়া যায়নি বা আপনার নয়।", parse_mode="Markdown")
         except Exception:
             pass
         return
@@ -1905,7 +1932,7 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     gmail_count = len(get_gmail_saved_mails(mails))
     hotmail_count = len(get_hotmail_saved_mails(mails))
     plan_info = get_effective_plan(uid)
-    db_mode = "MongoDB Cloud" if MONGODB_URI else "Local JSON"
+    db_mode = "Per-User File + MongoDB" if MONGODB_URI else "Per-User Private File"
 
     await update.message.reply_text(
         "📊 **BOT STATS**\n"
@@ -1914,9 +1941,9 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• **Your Plan:** `{plan_info['label']}`\n"
         f"• **USD Rate:** `1$ = {USD_RATE:g} ৳`\n"
         f"• **Storage:** `{db_mode}`\n"
-        f"• **Total Saved:** **{len(mails)}** টি\n"
-        f"• **Hotmail/Outlook:** **{hotmail_count}** টি\n"
-        f"• **Gmail:** **{gmail_count}** টি\n"
+        f"• **Your Saved:** **{len(mails)}** টি\n"
+        f"• **Your Hotmail/Outlook:** **{hotmail_count}** টি\n"
+        f"• **Your Gmail:** **{gmail_count}** টি\n"
         f"• **Invoice Channel:** `{'Active' if INVOICE_CHANNEL_ID else 'Not Set'}`",
         reply_markup=build_bottom_reply_keyboard(),
         parse_mode="Markdown",
@@ -2018,7 +2045,8 @@ async def cmd_saved(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_edituser(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_authorized(update.effective_user.id):
+    uid = update.effective_user.id
+    if not is_authorized(uid):
         await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
         return
     if len(context.args) < 2:
@@ -2030,9 +2058,9 @@ async def cmd_edituser(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     old_u = context.args[0].strip()
     new_u = context.args[1].strip()
-    updated = update_username_in_db(old_u, new_u)
+    updated = update_username_in_db(old_u, new_u, owner_id=uid)
     if not updated:
-        await update.message.reply_text(f"❌ `{old_u}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি।", parse_mode="Markdown")
+        await update.message.reply_text(f"❌ আপনার আইডিতে `{old_u}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি।", parse_mode="Markdown")
         return
 
     await update.message.reply_text(
@@ -2047,7 +2075,8 @@ async def cmd_edituser(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_del(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_authorized(update.effective_user.id):
+    uid = update.effective_user.id
+    if not is_authorized(uid):
         await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
         return
     if not context.args:
@@ -2058,12 +2087,12 @@ async def cmd_del(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     arg = " ".join(context.args).strip()
-    removed_item = remove_saved_mail_by_username(arg)
+    removed_item = remove_saved_mail_by_username(arg, owner_id=uid)
     if not removed_item and arg.replace("#", "").isdigit():
-        removed_item = remove_saved_mail_by_index(int(arg.replace("#", "")))
+        removed_item = remove_saved_mail_by_index(int(arg.replace("#", "")), owner_id=uid)
 
     if not removed_item:
-        await update.message.reply_text(f"⚠️ `{arg}` নামে কোনো সেভ করা মেইল পাওয়া যায়নি।", parse_mode="Markdown")
+        await update.message.reply_text(f"⚠️ আপনার আইডিতে `{arg}` নামে কোনো সেভ করা মেইল পাওয়া যায়নি।", parse_mode="Markdown")
         return
 
     await update.message.reply_text(
@@ -2086,17 +2115,17 @@ async def cmd_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     query_str = " ".join(context.args).strip()
-    target = get_mail_by_username(query_str)
+    target = get_mail_by_username(query_str, owner_id=uid)
 
     if not target and query_str.replace("#", "").isdigit():
-        mails = get_all_saved_mails()
+        mails = get_all_saved_mails(owner_id=uid)
         pos = int(query_str.replace("#", ""))
         if 1 <= pos <= len(mails):
             target = mails[pos - 1]
 
     if not target:
         await update.message.reply_text(
-            f"❌ `{query_str}` নামে কোনো সেভ করা মেইল পাওয়া যায়নি। `/saved` লিখে সেভ করা ইউজারনেম দেখুন।",
+            f"❌ আপনার আইডিতে `{query_str}` নামে কোনো সেভ করা মেইল পাওয়া যায়নি। `/saved` লিখে আপনার সেভ করা ইউজারনেম দেখুন।",
             parse_mode="Markdown",
         )
         return
@@ -2117,6 +2146,7 @@ async def cmd_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "platform": platform,
         "provider": prov,
         "username": uname,
+        "owner_id": uid,
         "saved": True,
         "one_time": False,
     }
@@ -2137,15 +2167,15 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     mails = get_all_saved_mails(owner_id=uid)
     if not mails:
-        await update.message.reply_text("চেক করার মতো কোনো সেভ করা মেইল নেই। আগে মেইল পাঠিয়ে **Save** করুন।", parse_mode="Markdown")
+        await update.message.reply_text("চেক করার মতো আপনার কোনো সেভ করা মেইল নেই। আগে মেইল পাঠিয়ে **Save** করুন।", parse_mode="Markdown")
         return
 
     await update.message.reply_text(format_check_all_card(mails), parse_mode="Markdown")
 
 
-async def refresh_record_in_place(rec_id: str, context: ContextTypes.DEFAULT_TYPE, target_msg):
+async def refresh_record_in_place(rec_id: str, context: ContextTypes.DEFAULT_TYPE, target_msg, requester_uid: int):
     rec = temp_records.get(rec_id)
-    if not rec:
+    if not rec or rec.get("owner_id") != requester_uid:
         try:
             await target_msg.edit_text("Code: ?", parse_mode="Markdown")
         except Exception:
@@ -2374,12 +2404,16 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("bref_"):
         bulk_id = data.replace("bref_", "", 1)
-        await refresh_bulk_in_place(bulk_id, query.message)
+        await refresh_bulk_in_place(bulk_id, query.message, uid)
 
     elif data.startswith("bdel_"):
         bulk_id = data.replace("bdel_", "", 1)
-        rec = bulk_records.pop(bulk_id, None)
-        addr = rec["email"] if rec else "বাল্ক আইটেম"
+        rec = bulk_records.get(bulk_id)
+        if not rec or rec.get("owner_id") != uid:
+            await query.answer("এই রেকর্ডটি আপনার নয়।", show_alert=True)
+            return
+        bulk_records.pop(bulk_id, None)
+        addr = rec["email"]
         try:
             await query.edit_message_text(f"🗑️ `{addr}` ডিলিট করা হয়েছে।", parse_mode="Markdown")
         except Exception:
@@ -2392,9 +2426,9 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("acc_"):
         uname = data.replace("acc_", "", 1).strip()
-        item = get_mail_by_username(uname)
+        item = get_mail_by_username(uname, owner_id=uid)
         if not item:
-            await query.message.reply_text(f"❌ `{uname}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি।", parse_mode="Markdown")
+            await query.message.reply_text(f"❌ আপনার আইডিতে `{uname}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি।", parse_mode="Markdown")
             return
         actual_u = item.get("username", uname)
         await query.message.reply_text(
@@ -2405,9 +2439,9 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("edit_u_"):
         uname = data.replace("edit_u_", "", 1).strip()
-        item = get_mail_by_username(uname)
+        item = get_mail_by_username(uname, owner_id=uid)
         if not item:
-            await query.message.reply_text(f"❌ `{uname}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি।", parse_mode="Markdown")
+            await query.message.reply_text(f"❌ আপনার আইডিতে `{uname}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি।", parse_mode="Markdown")
             return
         actual_u = item.get("username", uname)
         awaiting_edit_username[uid] = actual_u
@@ -2419,24 +2453,24 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("delu_"):
         uname = data.replace("delu_", "", 1).strip()
-        removed = remove_saved_mail_by_username(uname)
+        removed = remove_saved_mail_by_username(uname, owner_id=uid)
         if removed:
             await query.edit_message_text(f"🗑️ `{uname}` ডিলিট করা হয়েছে।", parse_mode="Markdown")
         else:
-            await query.message.reply_text(f"⚠️ `{uname}` ডিলিট করা যায়নি বা পাওয়া যায়নি।", parse_mode="Markdown")
+            await query.message.reply_text(f"⚠️ আপনার আইডিতে `{uname}` ডিলিট করা যায়নি বা পাওয়া যায়নি।", parse_mode="Markdown")
 
     elif data.startswith("save_"):
         rec_id = data.replace("save_", "", 1)
         rec = temp_records.get(rec_id)
-        if not rec:
-            await query.edit_message_text("এই রেকর্ডটির মেয়াদ শেষ হয়েছে। অনুগ্রহ করে আবার মেইল পাঠান।")
+        if not rec or rec.get("owner_id") != uid:
+            await query.edit_message_text("এই রেকর্ডটির মেয়াদ শেষ হয়েছে বা আপনার নয়। অনুগ্রহ করে আবার মেইল পাঠান।")
             return
         prov = rec.get("provider") or detect_provider_from_line(rec["raw"])
         allowed, deny_msg = can_save_mail(uid, prov)
         if not allowed:
             await query.message.reply_text(deny_msg, reply_markup=build_locked_upgrade_keyboard(), parse_mode="Markdown")
             return
-        awaiting_username[uid] = rec
+        awaiting_username[uid] = dict(rec, owner_id=uid)
         await query.message.reply_text(
             f"মেইল `{rec['email']}` সেভ করার জন্য একটি **ইউজারনেম** লিখে পাঠান\n"
             f"উদাহরণ: `x1` বা `mail_01` (স্পেস ছাড়া)",
@@ -2445,10 +2479,14 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("rem_"):
         rec_id = data.replace("rem_", "", 1)
-        rec = temp_records.pop(rec_id, None)
-        email_label = rec["email"] if rec else "এই মেইলটি"
-        if rec and not rec.get("one_time"):
-            remove_saved_mail_by_email(email_label)
+        rec = temp_records.get(rec_id)
+        if not rec or rec.get("owner_id") != uid:
+            await query.answer("এই রেকর্ডটি আপনার নয়।", show_alert=True)
+            return
+        temp_records.pop(rec_id, None)
+        email_label = rec["email"]
+        if not rec.get("one_time"):
+            remove_saved_mail_by_email(email_label, owner_id=uid)
         await query.edit_message_text(
             f"🗑️ `{email_label}` রিমুভ করা হয়েছে।",
             parse_mode="Markdown",
@@ -2456,7 +2494,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("ref_"):
         rec_id = data.replace("ref_", "", 1)
-        await refresh_record_in_place(rec_id, context, query.message)
+        await refresh_record_in_place(rec_id, context, query.message, uid)
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2525,10 +2563,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         mapped = message_to_rec_id.get(replied_msg.message_id)
         if mapped and mapped.startswith("bulk:"):
             bulk_id = mapped.replace("bulk:", "", 1)
-            await refresh_bulk_in_place(bulk_id, replied_msg)
+            await refresh_bulk_in_place(bulk_id, replied_msg, uid)
             return
         if mapped and mapped in temp_records:
-            await refresh_record_in_place(mapped, context, replied_msg)
+            await refresh_record_in_place(mapped, context, replied_msg, uid)
             return
 
     if uid in awaiting_edit_username:
@@ -2542,7 +2580,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        updated = update_username_in_db(old_u, new_u)
+        updated = update_username_in_db(old_u, new_u, owner_id=uid)
         if not updated:
             await update.message.reply_text(f"❌ `{old_u}` আপডেট করা যায়নি।", parse_mode="Markdown")
             return
@@ -2575,22 +2613,25 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(deny_msg, reply_markup=build_locked_upgrade_keyboard(), parse_mode="Markdown")
             return
 
-        add_saved_mail({
-            "username": username_label,
-            "email": rec["email"],
-            "provider": prov,
-            "raw": rec["raw"],
-            "saved_by": uid,
-        })
+        add_saved_mail(
+            {
+                "username": username_label,
+                "email": rec["email"],
+                "provider": prov,
+                "raw": rec["raw"],
+            },
+            owner_id=uid,
+        )
         rec["username"] = username_label
         rec["provider"] = prov
+        rec["owner_id"] = uid
         rec["saved"] = True
         rec["one_time"] = False
         rec_id = f"{uid}_saved_{username_label}_{abs(hash(rec['raw'])) % 100000}"
         temp_records[rec_id] = rec
 
         saved_msg = await update.message.reply_text(
-            "✅ **SAVED IN DB**\n"
+            "✅ **SAVED IN YOUR PRIVATE FILE**\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             f"• **Username:** `{username_label}`\n"
             f"• **Email:** `{rec['email']}`\n"
@@ -2685,6 +2726,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "codes": codes,
         "platform": platform,
         "provider": prov,
+        "owner_id": uid,
         "saved": False,
         "one_time": is_onetime,
     }
