@@ -11,12 +11,13 @@ from bot import (
     ADMIN_ID,
     BOT_TOKEN,
     MONGODB_URI,
-    SAVED_FILE,
+    USER_DATA_ROOT,
     USERS_FILE,
     ensure_files,
     get_account_provider,
     inspect_account_line,
     load_json,
+    load_user_mails_file,
 )
 
 logging.basicConfig(
@@ -57,19 +58,28 @@ def get_worker_mails() -> list:
             db = client.get_default_database()
             docs = list(db["saved_mails"].find({}, {"_id": 0}))
             client.close()
-            return docs
+            if docs:
+                return docs
         except Exception as e:
             logger.warning(f"MongoDB read failed in worker, falling back to JSON: {e}")
 
-    saved_data = load_json(SAVED_FILE, {"mails": []})
-    return saved_data.get("mails", [])
+    all_mails = []
+    if USER_DATA_ROOT.exists():
+        for entry in sorted(USER_DATA_ROOT.iterdir()):
+            if entry.is_dir() and entry.name.isdigit():
+                uid = int(entry.name)
+                for m in load_user_mails_file(uid):
+                    m_copy = dict(m)
+                    m_copy.setdefault("saved_by", uid)
+                    all_mails.append(m_copy)
+    return all_mails
 
 
 def get_alert_recipients() -> list:
     users_data = load_json(USERS_FILE, {"allowed_users": []})
-    recipients = set(users_data.get("allowed_users", []))
+    recipients = set(int(u) for u in users_data.get("allowed_users", []) if str(u).isdigit())
     if ADMIN_ID != 0:
-        recipients.add(ADMIN_ID)
+        recipients.add(int(ADMIN_ID))
     return sorted(recipients)
 
 
@@ -105,7 +115,7 @@ def run_check_cycle():
         email_addr = (item.get("email") or "").strip()
         uname = item.get("username", "unknown")
         prov = get_account_provider(item)
-        ok, reason, _, _ = inspect_account_line(item.get("raw", ""), provider_hint=prov)
+        ok, reason, _, _ = inspect_account_line(item.get("raw", ""), provider=prov)
 
         if not ok:
             currently_dead.add(email_addr)
