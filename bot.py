@@ -227,7 +227,6 @@ def get_user_display_name(user) -> str:
 
 
 def record_user_seen(user) -> bool:
-    """Returns True if this is the user's first time interacting with the bot."""
     if not user or not getattr(user, "id", None):
         return False
     uid = int(user.id)
@@ -1199,7 +1198,6 @@ def build_users_overview_keyboard() -> InlineKeyboardMarkup:
 def build_blocked_users_keyboard(blocked_uids: list[int]) -> InlineKeyboardMarkup:
     rows = []
     for uid in blocked_uids[:20]:
-        meta = get_known_user_meta(uid)
         rows.append([
             InlineKeyboardButton(
                 f"Remove from Block • {uid}",
@@ -1243,19 +1241,29 @@ def build_hotmail_hub_keyboard(user_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+def build_mail_action_rows_for_user(uname: str) -> list[list[InlineKeyboardButton]]:
+    clean_u = str(uname or "").strip()
+    if not clean_u:
+        return []
+    return [
+        [InlineKeyboardButton(f"⚡ Code Option • {clean_u}"[:36], callback_data=f"codeu_{clean_u}")],
+        [
+            InlineKeyboardButton(f"⚡ {clean_u}"[:22], callback_data=f"codeu_{clean_u}"),
+            InlineKeyboardButton(f"🔐 {clean_u}"[:22], callback_data=f"acc_{clean_u}"),
+            InlineKeyboardButton("✏️", callback_data=f"edit_u_{clean_u}"),
+            InlineKeyboardButton("🗑️ Delete", callback_data=f"delu_{clean_u}"),
+        ],
+    ]
+
+
 def build_single_mail_section_keyboard(hotmail_mails: list, user_id: int | None = None) -> InlineKeyboardMarkup:
-    rows = []
-    row = []
-    for item in hotmail_mails[:16]:
-        uname = str(item.get("username") or "Mail").strip()
+    rows: list[list[InlineKeyboardButton]] = []
+    for item in hotmail_mails[:10]:
+        uname = str(item.get("username") or "").strip()
         if not uname:
             continue
-        row.append(InlineKeyboardButton(f"⚡ {uname}"[:24], callback_data=f"codeu_{uname}"))
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
+        rows.extend(build_mail_action_rows_for_user(uname))
+
     action_row = [InlineKeyboardButton("⚡ One Time Use", callback_data="sec_onetime")]
     if user_id is None or not is_manually_added_user(user_id):
         action_row.append(InlineKeyboardButton("💎 Plans & Trial", callback_data="open_plans"))
@@ -1295,6 +1303,7 @@ def build_bulk_mail_keyboard(bulk_id: str) -> InlineKeyboardMarkup:
 
 def build_saved_mail_keyboard(rec_id: str, username: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"⚡ Code Option • {username}"[:36], callback_data=f"codeu_{username}")],
         [
             InlineKeyboardButton("🔄 Refresh", callback_data=f"ref_{rec_id}"),
             InlineKeyboardButton("🔐 Access Details", callback_data=f"acc_{username}"),
@@ -1308,9 +1317,10 @@ def build_saved_mail_keyboard(rec_id: str, username: str) -> InlineKeyboardMarku
 
 def build_access_card_keyboard(username: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"⚡ Code Option • {username}"[:36], callback_data=f"codeu_{username}")],
         [
             InlineKeyboardButton("✏️ Edit Username", callback_data=f"edit_u_{username}"),
-            InlineKeyboardButton("⚡ Get OTP", callback_data=f"codeu_{username}"),
+            InlineKeyboardButton("🗑️ Delete", callback_data=f"delu_{username}"),
         ],
     ])
 
@@ -1318,16 +1328,12 @@ def build_access_card_keyboard(username: str) -> InlineKeyboardMarkup:
 def build_saved_list_keyboard(mails: list) -> InlineKeyboardMarkup | None:
     if not mails:
         return None
-    rows = []
-    for item in mails[:16]:
+    rows: list[list[InlineKeyboardButton]] = []
+    for item in mails[:10]:
         uname = str(item.get("username") or "").strip()
         if not uname:
             continue
-        rows.append([
-            InlineKeyboardButton(f"⚡ {uname}", callback_data=f"codeu_{uname}"),
-            InlineKeyboardButton(f"🔐 {uname}", callback_data=f"acc_{uname}"),
-            InlineKeyboardButton("✏️", callback_data=f"edit_u_{uname}"),
-        ])
+        rows.extend(build_mail_action_rows_for_user(uname))
     return InlineKeyboardMarkup(rows) if rows else None
 
 
@@ -3186,7 +3192,29 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         uname = data.replace("delu_", "", 1).strip()
         removed = remove_saved_mail_by_username(uname, owner_id=uid)
         if removed:
-            await query.edit_message_text(f"🗑️ `{uname}` ডিলিট করা হয়েছে।", parse_mode="Markdown")
+            deleted_email = removed.get("email", "")
+            deleted_user = removed.get("username", uname)
+            notice_text = f"🗑️ `{deleted_user}` (`{deleted_email}`) ডিলিট করা হয়েছে।"
+            current_sec = active_section.get(uid)
+            try:
+                if current_sec == "gmail":
+                    gm_mails = get_gmail_saved_mails(owner_id=uid)
+                    await query.edit_message_text(
+                        f"{notice_text}\n\n{format_gmail_section_card(gm_mails)}",
+                        reply_markup=build_saved_list_keyboard(gm_mails),
+                        parse_mode="Markdown",
+                    )
+                elif current_sec == "single":
+                    hm_mails = get_hotmail_saved_mails(owner_id=uid)
+                    await query.edit_message_text(
+                        f"{notice_text}\n\n{format_single_mail_section_card(hm_mails)}",
+                        reply_markup=build_single_mail_section_keyboard(hm_mails, user_id=uid),
+                        parse_mode="Markdown",
+                    )
+                else:
+                    await query.edit_message_text(notice_text, parse_mode="Markdown")
+            except Exception:
+                await query.message.reply_text(notice_text, parse_mode="Markdown")
         else:
             await query.message.reply_text(f"⚠️ `{uname}` ডিলিট করা যায়নি বা পাওয়া যায়নি।", parse_mode="Markdown")
 
