@@ -236,15 +236,31 @@ def record_user_seen(user) -> bool:
     key = str(uid)
     is_first_time = key not in users_map
     existing = users_map.get(key, {})
+    raw_uname = getattr(user, "username", None) or existing.get("username")
+    clean_uname = raw_uname.lstrip("@") if isinstance(raw_uname, str) and raw_uname else None
     users_map[key] = {
         "user_id": uid,
         "name": get_user_display_name(user),
-        "username": getattr(user, "username", None) or existing.get("username"),
+        "username": clean_uname,
         "first_seen": existing.get("first_seen") or time.time(),
         "last_seen": time.time(),
     }
     save_json(KNOWN_USERS_FILE, data)
     return is_first_time
+
+
+def get_known_user_meta(user_id: int) -> dict:
+    uid = int(user_id)
+    known_map = load_json(KNOWN_USERS_FILE, {"users": {}}).get("users", {})
+    entry = known_map.get(str(uid), {})
+    name = (entry.get("name") or "").strip() or f"User {uid}"
+    raw_u = (entry.get("username") or "").strip().lstrip("@")
+    username_disp = f"@{raw_u}" if raw_u else "N/A"
+    return {
+        "user_id": uid,
+        "name": name,
+        "username": username_disp,
+    }
 
 
 def collect_all_target_user_ids(include_admin: bool = False) -> list[int]:
@@ -305,8 +321,6 @@ def is_manually_added_user(user_id: int) -> bool:
 
 
 def get_blocked_reply_text() -> str:
-    if SUPPORT_USERNAME:
-        return f"ডাইরেক এডমিনের সাথে যোগাযোগ করুন (@{SUPPORT_USERNAME})"
     return "ডাইরেক এডমিনের সাথে যোগাযোগ করুন"
 
 
@@ -319,7 +333,7 @@ async def reject_if_blocked(update: Update) -> bool:
     msg_text = get_blocked_reply_text()
     if update.callback_query:
         try:
-            await update.callback_query.answer("ডাইরেক এডমিনের সাথে যোগাযোগ করুন", show_alert=True)
+            await update.callback_query.answer(msg_text, show_alert=True)
         except Exception:
             pass
         if update.callback_query.message:
@@ -333,6 +347,15 @@ async def reject_if_blocked(update: Update) -> bool:
         except Exception:
             pass
     return True
+
+
+async def notify_user_action(bot, target_uid: int, text: str):
+    if not bot or not target_uid or (ADMIN_ID != 0 and int(target_uid) == int(ADMIN_ID)):
+        return
+    try:
+        await bot.send_message(chat_id=int(target_uid), text=text, parse_mode="Markdown")
+    except Exception as e:
+        logger.warning(f"Failed to send notice to user {target_uid}: {e}")
 
 
 def load_user_mails_file(user_id: int) -> list:
@@ -1161,6 +1184,48 @@ def build_invoice_approval_keyboard(inv_id: str) -> InlineKeyboardMarkup:
     ])
 
 
+def build_users_overview_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("👥 Total Users", callback_data="adm_users_total"),
+            InlineKeyboardButton("🚫 Blocked Users", callback_data="adm_users_blocked"),
+        ],
+        [
+            InlineKeyboardButton("💎 Sub Users", callback_data="adm_users_sub"),
+        ],
+    ])
+
+
+def build_blocked_users_keyboard(blocked_uids: list[int]) -> InlineKeyboardMarkup:
+    rows = []
+    for uid in blocked_uids[:20]:
+        meta = get_known_user_meta(uid)
+        rows.append([
+            InlineKeyboardButton(
+                f"Remove from Block • {uid}",
+                callback_data=f"adm_unblock_{uid}",
+            )
+        ])
+    rows.append([InlineKeyboardButton("⬅️ Back to Overview", callback_data="adm_users_overview")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_user_detail_list_keyboard(uids: list[int], mode: str) -> InlineKeyboardMarkup:
+    rows = []
+    for uid in uids[:15]:
+        if mode == "sub":
+            rows.append([
+                InlineKeyboardButton(f"🚫 Remove Sub • {uid}", callback_data=f"adm_remsub_{uid}"),
+                InlineKeyboardButton(f"⛔ Block • {uid}", callback_data=f"adm_block_{uid}"),
+            ])
+        else:
+            rows.append([
+                InlineKeyboardButton(f"⛔ Block • {uid}", callback_data=f"adm_block_{uid}"),
+            ])
+    rows.append([InlineKeyboardButton("⬅️ Back to Overview", callback_data="adm_users_overview")])
+    return InlineKeyboardMarkup(rows)
+
+
 def build_hotmail_hub_keyboard(user_id: int) -> InlineKeyboardMarkup:
     bulk_label = "📦 Bulk Mail" if is_section_unlocked(user_id, "bulk") else "🔒 Bulk Mail"
     single_label = "✉️ Single Mail" if is_section_unlocked(user_id, "single") else "🔒 Single Mail"
@@ -1642,6 +1707,117 @@ def format_payment_instructions(method_code: str, plan_key: str) -> tuple[str, s
         "পেমেন্ট করে **Screenshot** পাঠান।"
     )
     return "Binance UID", msg
+
+
+def get_users_stats_snapshot() -> dict:
+    known_map = load_json(KNOWN_USERS_FILE, {"users": {}}).get("users", {})
+    allowed_set = set(int(x) for x in load_json(USERS_FILE, {"allowed_users": []}).get("allowed_users", []) if str(x).isdigit())
+    blocked_set = set(int(x) for x in load_json(BLOCKED_USERS_FILE, {"blocked_users": []}).get("blocked_users", []) if str(x).isdigit())
+    subs_map = load_json(SUBS_FILE, {"users": {}}).get("users", {})
+
+    all_uids: set[int] = set()
+    for k in known_map.keys():
+        if str(k).isdigit():
+            all_uids.add(int(k))
+    for k in subs_map.keys():
+        if str(k).isdigit():
+            all_uids.add(int(k))
+    all_uids.update(allowed_set)
+    all_uids.update(blocked_set)
+    if ADMIN_ID != 0:
+        all_uids.discard(int(ADMIN_ID))
+
+    sub_uids: list[int] = []
+    added_uids: list[int] = []
+    trial_uids: list[int] = []
+    free_uids: list[int] = []
+
+    now = time.time()
+    for uid in sorted(all_uids):
+        sub = get_user_sub(uid)
+        has_active_paid = bool(
+            sub and sub.get("plan") in ("pro_15", "pro_30") and float(sub.get("expires_at") or 0) > now
+        )
+        has_active_trial = bool(
+            sub and sub.get("plan") == "trial_7" and float(sub.get("expires_at") or 0) > now
+        )
+
+        if has_active_paid:
+            sub_uids.append(uid)
+        elif has_active_trial:
+            trial_uids.append(uid)
+        elif uid in allowed_set:
+            added_uids.append(uid)
+        else:
+            free_uids.append(uid)
+
+    return {
+        "all_uids": sorted(all_uids),
+        "sub_uids": sub_uids,
+        "added_uids": added_uids,
+        "trial_uids": trial_uids,
+        "free_uids": free_uids,
+        "blocked_uids": sorted(blocked_set),
+    }
+
+
+def format_users_overview_text() -> str:
+    snap = get_users_stats_snapshot()
+    return (
+        "👥 **USERS OVERVIEW**\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"• **Bot:** **{BOT_NAME}**\n"
+        f"• **Total Users:** **{len(snap['all_uids'])}** জন\n"
+        f"• **Subscription নেওয়া:** **{len(snap['sub_uids'])}** জন\n"
+        f"• **নিজে Add করা (Sub ছাড়া):** **{len(snap['added_uids'])}** জন\n"
+        f"• **Free Trial ইউজ করছে:** **{len(snap['trial_uids'])}** জন\n"
+        f"• **Full Free ইউজ করছে:** **{len(snap['free_uids'])}** জন\n"
+        f"• **Blocked Users:** **{len(snap['blocked_uids'])}** জন"
+    )
+
+
+def format_blocked_users_list_text() -> str:
+    snap = get_users_stats_snapshot()
+    blocked = snap["blocked_uids"]
+    if not blocked:
+        return (
+            "🚫 **BLOCKED USERS**\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "বর্তমানে কোনো ব্লকড ইউজার নেই।"
+        )
+    lines = [
+        "🚫 **BLOCKED USERS**",
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+    for uid in blocked[:20]:
+        meta = get_known_user_meta(uid)
+        lines.append(
+            f"• **User ID:** `{meta['user_id']}`\n"
+            f"  **Username:** `{meta['username']}`\n"
+            f"  **Name:** **{meta['name']}**"
+        )
+    return "\n".join(lines)
+
+
+def format_user_group_list_text(title: str, uids: list[int], tag_label: str) -> str:
+    if not uids:
+        return (
+            f"{title}\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "এই ক্যাটাগরিতে কোনো ইউজার নেই।"
+        )
+    lines = [
+        title,
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+    for uid in uids[:15]:
+        meta = get_known_user_meta(uid)
+        lines.append(
+            f"• **User ID:** `{meta['user_id']}` | `{tag_label}`\n"
+            f"  **Username:** `{meta['username']}`\n"
+            f"  **Name:** **{meta['name']}**"
+        )
+    return "\n".join(lines)
 
 
 async def send_support_contact(target_message, user=None):
@@ -2288,8 +2464,13 @@ async def cmd_removesub(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     remove_user_subscription(uid)
+    await notify_user_action(
+        context.bot,
+        uid,
+        f"🚫 **{BOT_NAME} — সাবস্ক্রিপশন বাতিল নোটিশ:**\nআপনার বর্তমান সাবস্ক্রিপশন বাতিল করা হয়েছে।",
+    )
     await update.message.reply_text(
-        f"🚫 ইউজার `{uid}`-এর সাবস্ক্রিপশন বাতিল করা হয়েছে।",
+        f"🚫 ইউজার `{uid}`-এর সাবস্ক্রিপশন বাতিল করা হয়েছে এবং তাকে নোটিশ পাঠানো হয়েছে।",
         parse_mode="Markdown",
     )
 
@@ -2307,8 +2488,13 @@ async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     set_user_blocked(uid, True)
+    await notify_user_action(
+        context.bot,
+        uid,
+        f"⛔ **{BOT_NAME}:**\nআপনার অ্যাকাউন্ট ব্লক করা হয়েছে। ডাইরেক এডমিনের সাথে যোগাযোগ করুন",
+    )
     await update.message.reply_text(
-        f"⛔ ইউজার `{uid}` ব্লক করা হয়েছে। সে আর বট ব্যবহার করতে পারবে না।",
+        f"⛔ ইউজার `{uid}` ব্লক করা হয়েছে এবং তাকে নোটিশ পাঠানো হয়েছে।",
         parse_mode="Markdown",
     )
 
@@ -2326,8 +2512,13 @@ async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     set_user_blocked(uid, False)
+    await notify_user_action(
+        context.bot,
+        uid,
+        f"✅ **{BOT_NAME}:**\nআপনাকে আনব্লক করা হয়েছে। এখন থেকে আপনি বট ব্যবহার করতে পারবেন।",
+    )
     await update.message.reply_text(
-        f"✅ ইউজার `{uid}` আনব্লক করা হয়েছে।",
+        f"✅ ইউজার `{uid}` আনব্লক করা হয়েছে এবং তাকে নোটিশ পাঠানো হয়েছে।",
         parse_mode="Markdown",
     )
 
@@ -2410,57 +2601,9 @@ async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if ADMIN_ID == 0 or int(update.effective_user.id) != int(ADMIN_ID):
         return
 
-    known_map = load_json(KNOWN_USERS_FILE, {"users": {}}).get("users", {})
-    allowed_set = set(int(x) for x in load_json(USERS_FILE, {"allowed_users": []}).get("allowed_users", []) if str(x).isdigit())
-    blocked_set = set(int(x) for x in load_json(BLOCKED_USERS_FILE, {"blocked_users": []}).get("blocked_users", []) if str(x).isdigit())
-    subs_map = load_json(SUBS_FILE, {"users": {}}).get("users", {})
-
-    all_uids: set[int] = set()
-    for k in known_map.keys():
-        if str(k).isdigit():
-            all_uids.add(int(k))
-    for k in subs_map.keys():
-        if str(k).isdigit():
-            all_uids.add(int(k))
-    all_uids.update(allowed_set)
-    if ADMIN_ID != 0:
-        all_uids.discard(int(ADMIN_ID))
-
-    sub_taken_count = 0
-    added_without_sub_count = 0
-    trial_active_count = 0
-    full_free_count = 0
-
-    now = time.time()
-    for uid in sorted(all_uids):
-        sub = get_user_sub(uid)
-        has_active_paid = bool(
-            sub and sub.get("plan") in ("pro_15", "pro_30") and float(sub.get("expires_at") or 0) > now
-        )
-        has_active_trial = bool(
-            sub and sub.get("plan") == "trial_7" and float(sub.get("expires_at") or 0) > now
-        )
-
-        if has_active_paid:
-            sub_taken_count += 1
-        elif has_active_trial:
-            trial_active_count += 1
-        elif uid in allowed_set:
-            added_without_sub_count += 1
-        else:
-            full_free_count += 1
-
-    total_users = len(all_uids)
     await update.message.reply_text(
-        "👥 **USERS OVERVIEW**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"• **Bot:** **{BOT_NAME}**\n"
-        f"• **Total Users:** **{total_users}** জন\n"
-        f"• **Subscription নেওয়া:** **{sub_taken_count}** জন\n"
-        f"• **নিজে Add করা (Sub ছাড়া):** **{added_without_sub_count}** জন\n"
-        f"• **Free Trial ইউজ করছে:** **{trial_active_count}** জন\n"
-        f"• **Full Free ইউজ করছে:** **{full_free_count}** জন\n"
-        f"• **Blocked Users:** **{len(blocked_set)}** জন",
+        format_users_overview_text(),
+        reply_markup=build_users_overview_keyboard(),
         parse_mode="Markdown",
     )
 
@@ -2685,6 +2828,118 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await check_and_enforce_trial_lifecycle(context.bot, uid)
 
     data = query.data or ""
+
+    if data.startswith("adm_users_") or data.startswith("adm_block_") or data.startswith("adm_unblock_") or data.startswith("adm_remsub_"):
+        if ADMIN_ID == 0 or uid != int(ADMIN_ID):
+            await query.answer("শুধুমাত্র অ্যাডমিন এই অপশন ব্যবহার করতে পারবেন।", show_alert=True)
+            return
+
+        if data == "adm_users_overview":
+            try:
+                await query.edit_message_text(
+                    format_users_overview_text(),
+                    reply_markup=build_users_overview_keyboard(),
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+            return
+
+        if data == "adm_users_total":
+            snap = get_users_stats_snapshot()
+            try:
+                await query.edit_message_text(
+                    format_user_group_list_text("👥 **TOTAL USERS LIST**", snap["all_uids"], "User"),
+                    reply_markup=build_user_detail_list_keyboard(snap["all_uids"], mode="total"),
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+            return
+
+        if data == "adm_users_blocked":
+            snap = get_users_stats_snapshot()
+            try:
+                await query.edit_message_text(
+                    format_blocked_users_list_text(),
+                    reply_markup=build_blocked_users_keyboard(snap["blocked_uids"]),
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+            return
+
+        if data == "adm_users_sub":
+            snap = get_users_stats_snapshot()
+            try:
+                await query.edit_message_text(
+                    format_user_group_list_text("💎 **SUBSCRIPTION USERS**", snap["sub_uids"], "Sub Active"),
+                    reply_markup=build_user_detail_list_keyboard(snap["sub_uids"], mode="sub"),
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+            return
+
+        if data.startswith("adm_unblock_"):
+            target_id = _clean_user_id_arg(data.replace("adm_unblock_", "", 1))
+            if target_id:
+                set_user_blocked(target_id, False)
+                await notify_user_action(
+                    context.bot,
+                    target_id,
+                    f"✅ **{BOT_NAME}:**\nআপনাকে আনব্লক করা হয়েছে। এখন থেকে আপনি বট ব্যবহার করতে পারবেন।",
+                )
+            snap = get_users_stats_snapshot()
+            try:
+                await query.edit_message_text(
+                    format_blocked_users_list_text(),
+                    reply_markup=build_blocked_users_keyboard(snap["blocked_uids"]),
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+            return
+
+        if data.startswith("adm_block_"):
+            target_id = _clean_user_id_arg(data.replace("adm_block_", "", 1))
+            if target_id and target_id != int(ADMIN_ID):
+                set_user_blocked(target_id, True)
+                await notify_user_action(
+                    context.bot,
+                    target_id,
+                    f"⛔ **{BOT_NAME}:**\nআপনার অ্যাকাউন্ট ব্লক করা হয়েছে। ডাইরেক এডমিনের সাথে যোগাযোগ করুন",
+                )
+            snap = get_users_stats_snapshot()
+            try:
+                await query.edit_message_text(
+                    format_user_group_list_text("👥 **TOTAL USERS LIST**", snap["all_uids"], "User"),
+                    reply_markup=build_user_detail_list_keyboard(snap["all_uids"], mode="total"),
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+            return
+
+        if data.startswith("adm_remsub_"):
+            target_id = _clean_user_id_arg(data.replace("adm_remsub_", "", 1))
+            if target_id:
+                remove_user_subscription(target_id)
+                await notify_user_action(
+                    context.bot,
+                    target_id,
+                    f"🚫 **{BOT_NAME} — সাবস্ক্রিপশন বাতিল নোটিশ:**\nআপনার বর্তমান সাবস্ক্রিপশন বাতিল করা হয়েছে।",
+                )
+            snap = get_users_stats_snapshot()
+            try:
+                await query.edit_message_text(
+                    format_user_group_list_text("💎 **SUBSCRIPTION USERS**", snap["sub_uids"], "Sub Active"),
+                    reply_markup=build_user_detail_list_keyboard(snap["sub_uids"], mode="sub"),
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+            return
 
     if data.startswith("inv_app_") or data.startswith("inv_rej_"):
         if ADMIN_ID == 0 or uid != int(ADMIN_ID):
