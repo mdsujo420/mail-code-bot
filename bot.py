@@ -1336,15 +1336,24 @@ def build_access_card_keyboard(username: str) -> InlineKeyboardMarkup:
     ])
 
 
-def build_saved_list_keyboard(mails: list) -> InlineKeyboardMarkup | None:
-    if not mails:
-        return None
+def build_saved_category_keyboard(hm_count: int, gm_count: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(f"📧 Hotmail / Outlook ({hm_count})", callback_data="saved_cat_hotmail"),
+            InlineKeyboardButton(f"✉️ Gmail ({gm_count})", callback_data="saved_cat_gmail"),
+        ],
+    ])
+
+
+def build_saved_list_keyboard(mails: list, back_to_categories: bool = False) -> InlineKeyboardMarkup | None:
     rows: list[list[InlineKeyboardButton]] = []
     for item in mails[:10]:
         uname = str(item.get("username") or "").strip()
         if not uname:
             continue
         rows.extend(build_mail_action_rows_for_user(uname))
+    if back_to_categories:
+        rows.append([InlineKeyboardButton("⬅️ সেকশন পরিবর্তন করুন", callback_data="saved_cat_menu")])
     return InlineKeyboardMarkup(rows) if rows else None
 
 
@@ -2051,19 +2060,32 @@ async def send_bulk_section(target_message, uid: int):
     )
 
 
-def format_saved_summary_text(mails: list) -> str:
+def format_saved_category_chooser_text(hm_count: int, gm_count: int) -> str:
+    return (
+        "📂 **SAVED ACCOUNTS**\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"• **Hotmail / Outlook:** **{hm_count}** টি\n"
+        f"• **Gmail:** **{gm_count}** টি\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "**কোন সেকশন দেখতে চাচ্ছেন?**"
+    )
+
+
+def format_saved_summary_text(mails: list, category_label: str | None = None) -> str:
     total = len(mails)
+    header_title = f"📂 **SAVED {category_label.upper()}**" if category_label else "📂 **SAVED ACCOUNTS**"
     if not mails:
+        empty_label = f"{category_label} " if category_label else ""
         return (
-            "📂 **SAVED ACCOUNTS**\n"
+            f"{header_title}\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "• **Saved Mail:** **0** টি\n"
+            f"• **Saved {empty_label}Mail:** **0** টি\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             "কোনো মেইল সেভ করা নেই।"
         )
 
     lines = [
-        "📂 **SAVED ACCOUNTS**",
+        header_title,
         "━━━━━━━━━━━━━━━━━━━━",
         f"• **Saved Mail:** **{total}** টি",
         "━━━━━━━━━━━━━━━━━━━━",
@@ -2079,6 +2101,40 @@ def format_saved_summary_text(mails: list) -> str:
         "• `/edituser <old> <new>` — `/edituser x1 x2`",
     ])
     return "\n".join(lines)
+
+
+async def send_saved_category_menu(target_message, uid: int):
+    active_section[uid] = "saved_menu"
+    all_mails = get_all_saved_mails(owner_id=uid)
+    hm_count = len(get_hotmail_saved_mails(all_mails))
+    gm_count = len(get_gmail_saved_mails(all_mails))
+    await target_message.reply_text(
+        format_saved_category_chooser_text(hm_count, gm_count),
+        reply_markup=build_saved_category_keyboard(hm_count, gm_count),
+        parse_mode="Markdown",
+    )
+
+
+async def send_saved_by_category(target_message, uid: int, category: str, edit_existing: bool = False):
+    all_mails = get_all_saved_mails(owner_id=uid)
+    if category == "gmail":
+        active_section[uid] = "saved_gmail"
+        filtered = get_gmail_saved_mails(all_mails)
+        cat_label = "Gmail"
+    else:
+        active_section[uid] = "saved_hotmail"
+        filtered = get_hotmail_saved_mails(all_mails)
+        cat_label = "Hotmail / Outlook"
+
+    text_body = format_saved_summary_text(filtered, category_label=cat_label)
+    markup = build_saved_list_keyboard(filtered, back_to_categories=True)
+    if edit_existing:
+        try:
+            await target_message.edit_text(text_body, reply_markup=markup, parse_mode="Markdown")
+            return
+        except Exception:
+            pass
+    await target_message.reply_text(text_body, reply_markup=markup, parse_mode="Markdown")
 
 
 async def open_saved_account_by_username(target_message, uid: int, username: str):
@@ -2653,12 +2709,7 @@ async def cmd_saved(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    mails = get_all_saved_mails(owner_id=uid)
-    await update.message.reply_text(
-        format_saved_summary_text(mails),
-        reply_markup=build_saved_list_keyboard(mails),
-        parse_mode="Markdown",
-    )
+    await send_saved_category_menu(update.message, uid)
 
 
 async def cmd_edituser(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3116,6 +3167,25 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         }
         await query.message.reply_text(prompt_txt, parse_mode="Markdown")
 
+    elif data == "saved_cat_menu":
+        all_mails = get_all_saved_mails(owner_id=uid)
+        hm_count = len(get_hotmail_saved_mails(all_mails))
+        gm_count = len(get_gmail_saved_mails(all_mails))
+        try:
+            await query.edit_message_text(
+                format_saved_category_chooser_text(hm_count, gm_count),
+                reply_markup=build_saved_category_keyboard(hm_count, gm_count),
+                parse_mode="Markdown",
+            )
+        except Exception:
+            await send_saved_category_menu(query.message, uid)
+
+    elif data == "saved_cat_hotmail":
+        await send_saved_by_category(query.message, uid, "hotmail", edit_existing=True)
+
+    elif data == "saved_cat_gmail":
+        await send_saved_by_category(query.message, uid, "gmail", edit_existing=True)
+
     elif data == "sec_hotmail":
         await send_hotmail_hub(query.message, uid)
 
@@ -3142,12 +3212,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode="Markdown",
             )
             return
-        mails = get_all_saved_mails(owner_id=uid)
-        await query.message.reply_text(
-            format_saved_summary_text(mails),
-            reply_markup=build_saved_list_keyboard(mails),
-            parse_mode="Markdown",
-        )
+        await send_saved_category_menu(query.message, uid)
 
     elif data == "menu_commands_help":
         is_adm = is_admin_user(uid)
@@ -3245,7 +3310,21 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             notice_text = f"🗑️ `{deleted_user}` (`{deleted_email}`) ডিলিট করা হয়েছে।"
             current_sec = active_section.get(uid)
             try:
-                if current_sec == "gmail":
+                if current_sec == "saved_gmail":
+                    gm_mails = get_gmail_saved_mails(owner_id=uid)
+                    await query.edit_message_text(
+                        f"{notice_text}\n\n{format_saved_summary_text(gm_mails, category_label='Gmail')}",
+                        reply_markup=build_saved_list_keyboard(gm_mails, back_to_categories=True),
+                        parse_mode="Markdown",
+                    )
+                elif current_sec == "saved_hotmail":
+                    hm_mails = get_hotmail_saved_mails(owner_id=uid)
+                    await query.edit_message_text(
+                        f"{notice_text}\n\n{format_saved_summary_text(hm_mails, category_label='Hotmail / Outlook')}",
+                        reply_markup=build_saved_list_keyboard(hm_mails, back_to_categories=True),
+                        parse_mode="Markdown",
+                    )
+                elif current_sec == "gmail":
                     gm_mails = get_gmail_saved_mails(owner_id=uid)
                     await query.edit_message_text(
                         f"{notice_text}\n\n{format_gmail_section_card(gm_mails)}",
