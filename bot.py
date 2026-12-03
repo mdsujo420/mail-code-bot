@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import email
 import html
@@ -40,7 +41,7 @@ logger = logging.getLogger("mail_inbox_bot")
 BOT_NAME = os.environ.get("BOT_NAME", "Mail inbox bot").strip() or "Mail inbox bot"
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_ID_RAW = os.environ.get("ADMIN_ID", "0").strip()
-ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW.isdigit() else 0
+ADMIN_ID = int(re.sub(r"[^0-9]", "", ADMIN_ID_RAW) or "0")
 
 
 def _parse_int_env(keys: list[str], default_val: int = 0) -> int:
@@ -99,8 +100,9 @@ DATA_DIR = Path("data")
 USERS_FILE = DATA_DIR / "access_users.json"
 PENDING_FILE = DATA_DIR / "pending_items.json"
 SUBS_FILE = DATA_DIR / "subscriptions.json"
+KNOWN_USERS_FILE = DATA_DIR / "known_users.json"
+BLOCKED_USERS_FILE = DATA_DIR / "blocked_users.json"
 USER_DATA_ROOT = DATA_DIR / "users"
-# Backward-compatible export for external scripts (per-user files live under USER_DATA_ROOT/<uid>/saved_mails.json)
 SAVED_FILE = USER_DATA_ROOT / "_shared_legacy_unused.json"
 
 awaiting_username = {}
@@ -126,6 +128,17 @@ REPLY_MENU_BUTTONS = {
 }
 
 _mongo_client = None
+
+
+def _clean_user_id_arg(raw_arg: str) -> int | None:
+    cleaned = re.sub(r"[^0-9]", "", (raw_arg or "").strip())
+    if not cleaned:
+        return None
+    try:
+        val = int(cleaned)
+        return val if val > 0 else None
+    except ValueError:
+        return None
 
 
 def get_db():
@@ -178,6 +191,10 @@ def ensure_files():
         PENDING_FILE.write_text(json.dumps({"last_checked": []}, indent=2), encoding="utf-8")
     if not SUBS_FILE.exists():
         SUBS_FILE.write_text(json.dumps({"users": {}}, indent=2), encoding="utf-8")
+    if not KNOWN_USERS_FILE.exists():
+        KNOWN_USERS_FILE.write_text(json.dumps({"users": {}}, indent=2), encoding="utf-8")
+    if not BLOCKED_USERS_FILE.exists():
+        BLOCKED_USERS_FILE.write_text(json.dumps({"blocked_users": []}, indent=2), encoding="utf-8")
 
 
 def load_json(path: Path, default):
@@ -196,6 +213,126 @@ def save_json(path: Path, data):
     content = json.dumps(data, indent=2, ensure_ascii=False)
     tmp_path.write_text(content, encoding="utf-8")
     tmp_path.replace(path)
+
+
+def get_user_display_name(user) -> str:
+    if not user:
+        return "User"
+    full_name = f"{getattr(user, 'first_name', '') or ''} {getattr(user, 'last_name', '') or ''}".strip()
+    if full_name:
+        return full_name
+    if getattr(user, "username", None):
+        return f"@{user.username}"
+    return str(getattr(user, "id", "User"))
+
+
+def record_user_seen(user) -> bool:
+    """Returns True if this is the user's first time interacting with the bot."""
+    if not user or not getattr(user, "id", None):
+        return False
+    uid = int(user.id)
+    data = load_json(KNOWN_USERS_FILE, {"users": {}})
+    users_map = data.setdefault("users", {})
+    key = str(uid)
+    is_first_time = key not in users_map
+    existing = users_map.get(key, {})
+    users_map[key] = {
+        "user_id": uid,
+        "name": get_user_display_name(user),
+        "username": getattr(user, "username", None) or existing.get("username"),
+        "first_seen": existing.get("first_seen") or time.time(),
+        "last_seen": time.time(),
+    }
+    save_json(KNOWN_USERS_FILE, data)
+    return is_first_time
+
+
+def collect_all_target_user_ids(include_admin: bool = False) -> list[int]:
+    known_map = load_json(KNOWN_USERS_FILE, {"users": {}}).get("users", {})
+    allowed_set = set(int(x) for x in load_json(USERS_FILE, {"allowed_users": []}).get("allowed_users", []) if str(x).isdigit())
+    blocked_set = set(int(x) for x in load_json(BLOCKED_USERS_FILE, {"blocked_users": []}).get("blocked_users", []) if str(x).isdigit())
+    subs_map = load_json(SUBS_FILE, {"users": {}}).get("users", {})
+
+    uids: set[int] = set()
+    for k in known_map.keys():
+        if str(k).isdigit():
+            uids.add(int(k))
+    for k in subs_map.keys():
+        if str(k).isdigit():
+            uids.add(int(k))
+    uids.update(allowed_set)
+
+    if USER_DATA_ROOT.exists():
+        for entry in USER_DATA_ROOT.iterdir():
+            if entry.is_dir() and entry.name.isdigit():
+                uids.add(int(entry.name))
+
+    uids -= blocked_set
+    if not include_admin and ADMIN_ID != 0:
+        uids.discard(int(ADMIN_ID))
+
+    return sorted(uids)
+
+
+def is_user_blocked(user_id: int) -> bool:
+    if ADMIN_ID != 0 and int(user_id) == int(ADMIN_ID):
+        return False
+    bdata = load_json(BLOCKED_USERS_FILE, {"blocked_users": []})
+    return int(user_id) in set(int(x) for x in bdata.get("blocked_users", []) if str(x).isdigit())
+
+
+def set_user_blocked(user_id: int, blocked: bool) -> bool:
+    uid = int(user_id)
+    if ADMIN_ID != 0 and uid == int(ADMIN_ID):
+        return False
+    bdata = load_json(BLOCKED_USERS_FILE, {"blocked_users": []})
+    bset = set(int(x) for x in bdata.get("blocked_users", []) if str(x).isdigit())
+    if blocked:
+        bset.add(uid)
+    else:
+        bset.discard(uid)
+    bdata["blocked_users"] = sorted(bset)
+    save_json(BLOCKED_USERS_FILE, bdata)
+    return True
+
+
+def is_manually_added_user(user_id: int) -> bool:
+    uid = int(user_id)
+    if ADMIN_ID != 0 and uid == int(ADMIN_ID):
+        return False
+    udata = load_json(USERS_FILE, {"allowed_users": []})
+    return uid in set(int(x) for x in udata.get("allowed_users", []) if str(x).isdigit())
+
+
+def get_blocked_reply_text() -> str:
+    if SUPPORT_USERNAME:
+        return f"ডাইরেক এডমিনের সাথে যোগাযোগ করুন (@{SUPPORT_USERNAME})"
+    return "ডাইরেক এডমিনের সাথে যোগাযোগ করুন"
+
+
+async def reject_if_blocked(update: Update) -> bool:
+    user = update.effective_user
+    if not user or not getattr(user, "id", None):
+        return False
+    if not is_user_blocked(int(user.id)):
+        return False
+    msg_text = get_blocked_reply_text()
+    if update.callback_query:
+        try:
+            await update.callback_query.answer("ডাইরেক এডমিনের সাথে যোগাযোগ করুন", show_alert=True)
+        except Exception:
+            pass
+        if update.callback_query.message:
+            try:
+                await update.callback_query.message.reply_text(msg_text)
+            except Exception:
+                pass
+    elif update.message:
+        try:
+            await update.message.reply_text(msg_text)
+        except Exception:
+            pass
+    return True
 
 
 def load_user_mails_file(user_id: int) -> list:
@@ -257,6 +394,31 @@ def save_user_sub(user_id: int, sub_data: dict):
     save_json(SUBS_FILE, data)
 
 
+def remove_user_subscription(user_id: int):
+    uid = int(user_id)
+    col = get_subs_collection()
+    if col is not None:
+        try:
+            col.update_one(
+                {"user_id": uid},
+                {"$set": {"plan": "free", "expires_at": 0, "revoked_at": time.time(), "notice_sent": False}},
+                upsert=True,
+            )
+        except Exception as e:
+            logger.warning(f"MongoDB sub revoke failed: {e}")
+    data = load_json(SUBS_FILE, {"users": {}})
+    old_sub = data.get("users", {}).get(str(uid), {})
+    data.setdefault("users", {})[str(uid)] = {
+        "user_id": uid,
+        "plan": "free",
+        "expires_at": 0,
+        "revoked_at": time.time(),
+        "trial_used": bool(old_sub.get("trial_used", False)),
+        "notice_sent": False,
+    }
+    save_json(SUBS_FILE, data)
+
+
 def activate_paid_plan_for_user(target_uid: int, plan_key: str) -> int:
     days = 15 if plan_key == "pro_15" else 30
     now = time.time()
@@ -269,16 +431,12 @@ def activate_paid_plan_for_user(target_uid: int, plan_key: str) -> int:
         "trial_used": bool(old_sub.get("trial_used", False)),
         "notice_sent": False,
     })
-    users_data = load_json(USERS_FILE, {"allowed_users": []})
-    allowed = set(users_data.get("allowed_users", []))
-    allowed.add(target_uid)
-    users_data["allowed_users"] = sorted(allowed)
-    save_json(USERS_FILE, users_data)
     return days
 
 
 def get_effective_plan(user_id: int) -> dict:
-    if ADMIN_ID != 0 and user_id == ADMIN_ID:
+    uid = int(user_id)
+    if ADMIN_ID != 0 and uid == int(ADMIN_ID):
         return {
             "plan": "pro_30",
             "label": "30-Day Unlimited",
@@ -286,10 +444,13 @@ def get_effective_plan(user_id: int) -> dict:
             "trial_used": True,
             "day_number": 0,
             "notice_sent": False,
+            "is_added_user": False,
         }
 
-    sub = get_user_sub(user_id)
+    added_by_admin = is_manually_added_user(uid)
+    sub = get_user_sub(uid)
     now = time.time()
+
     if sub and sub.get("plan") in ("trial_7", "pro_15", "pro_30"):
         expires_at = float(sub.get("expires_at") or 0)
         started_at = float(sub.get("started_at") or now)
@@ -308,7 +469,19 @@ def get_effective_plan(user_id: int) -> dict:
                 "trial_used": bool(sub.get("trial_used", False)),
                 "day_number": elapsed_days,
                 "notice_sent": bool(sub.get("notice_sent", False)),
+                "is_added_user": added_by_admin,
             }
+
+    if added_by_admin:
+        return {
+            "plan": "added_unlimited",
+            "label": "Added Access",
+            "expires_at": None,
+            "trial_used": True,
+            "day_number": 0,
+            "notice_sent": False,
+            "is_added_user": True,
+        }
 
     trial_used = bool(sub.get("trial_used", False)) if sub else False
     return {
@@ -318,6 +491,7 @@ def get_effective_plan(user_id: int) -> dict:
         "trial_used": trial_used,
         "day_number": 0,
         "notice_sent": False,
+        "is_added_user": False,
     }
 
 
@@ -552,33 +726,37 @@ def remove_saved_mail_by_email(email_addr: str, owner_id: int):
 
 
 def is_authorized(user_id: int) -> bool:
-    if ADMIN_ID != 0 and user_id == ADMIN_ID:
+    uid = int(user_id)
+    if is_user_blocked(uid):
+        return False
+    if ADMIN_ID != 0 and uid == int(ADMIN_ID):
         return True
-    users_data = load_json(USERS_FILE, {"allowed_users": []})
-    if user_id in users_data.get("allowed_users", []):
+    if is_manually_added_user(uid):
         return True
-    plan_info = get_effective_plan(user_id)
-    return plan_info["plan"] in ("free", "trial_7", "pro_15", "pro_30")
+    plan_info = get_effective_plan(uid)
+    return plan_info["plan"] in ("free", "trial_7", "pro_15", "pro_30", "added_unlimited")
 
 
 def is_section_unlocked(user_id: int, section_key: str) -> bool:
-    if ADMIN_ID != 0 and user_id == ADMIN_ID:
+    uid = int(user_id)
+    if ADMIN_ID != 0 and uid == int(ADMIN_ID):
         return True
-    plan_info = get_effective_plan(user_id)
-    if plan_info["plan"] in ("trial_7", "pro_15", "pro_30"):
+    plan_info = get_effective_plan(uid)
+    if plan_info["plan"] in ("trial_7", "pro_15", "pro_30", "added_unlimited"):
         return True
     return section_key in ("hotmail_hub", "onetime")
 
 
 def can_save_mail(user_id: int, provider: str) -> tuple[bool, str]:
-    plan_info = get_effective_plan(user_id)
+    uid = int(user_id)
+    plan_info = get_effective_plan(uid)
     plan = plan_info["plan"]
     if plan == "free":
         return False, "Free Plan-এ মেইল সেভ করা লক। 7-Day Trial শুরু করুন অথবা 15 / 30 দিনের Premium Plan নিন।"
-    if plan == "pro_30":
+    if plan in ("pro_30", "added_unlimited"):
         return True, ""
 
-    user_mails = get_all_saved_mails(owner_id=user_id)
+    user_mails = get_all_saved_mails(owner_id=uid)
     hm_count = len(get_hotmail_saved_mails(user_mails))
     gm_count = len(get_gmail_saved_mails(user_mails))
 
@@ -941,7 +1119,11 @@ def build_bottom_reply_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
-def build_locked_upgrade_keyboard() -> InlineKeyboardMarkup:
+def build_locked_upgrade_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
+    if user_id is not None and is_manually_added_user(user_id):
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("🆘 Help Line", callback_data="menu_support")],
+        ])
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🎁 7-Day Trial", callback_data="start_trial_7"),
@@ -982,19 +1164,21 @@ def build_invoice_approval_keyboard(inv_id: str) -> InlineKeyboardMarkup:
 def build_hotmail_hub_keyboard(user_id: int) -> InlineKeyboardMarkup:
     bulk_label = "📦 Bulk Mail" if is_section_unlocked(user_id, "bulk") else "🔒 Bulk Mail"
     single_label = "✉️ Single Mail" if is_section_unlocked(user_id, "single") else "🔒 Single Mail"
-    return InlineKeyboardMarkup([
+    rows = [
         [
             InlineKeyboardButton(bulk_label, callback_data="sec_bulk"),
             InlineKeyboardButton(single_label, callback_data="sec_single"),
         ],
         [
             InlineKeyboardButton("⚡ One Time Use", callback_data="sec_onetime"),
-            InlineKeyboardButton("💎 Plans & Trial", callback_data="open_plans"),
         ],
-    ])
+    ]
+    if not is_manually_added_user(user_id):
+        rows[-1].append(InlineKeyboardButton("💎 Plans & Trial", callback_data="open_plans"))
+    return InlineKeyboardMarkup(rows)
 
 
-def build_single_mail_section_keyboard(hotmail_mails: list) -> InlineKeyboardMarkup:
+def build_single_mail_section_keyboard(hotmail_mails: list, user_id: int | None = None) -> InlineKeyboardMarkup:
     rows = []
     row = []
     for item in hotmail_mails[:16]:
@@ -1007,8 +1191,10 @@ def build_single_mail_section_keyboard(hotmail_mails: list) -> InlineKeyboardMar
             row = []
     if row:
         rows.append(row)
-    rows.append([InlineKeyboardButton("⚡ One Time Use", callback_data="sec_onetime")])
-    rows.append([InlineKeyboardButton("💎 Plans & Trial", callback_data="open_plans")])
+    action_row = [InlineKeyboardButton("⚡ One Time Use", callback_data="sec_onetime")]
+    if user_id is None or not is_manually_added_user(user_id):
+        action_row.append(InlineKeyboardButton("💎 Plans & Trial", callback_data="open_plans"))
+    rows.append(action_row)
     return InlineKeyboardMarkup(rows)
 
 
@@ -1083,8 +1269,6 @@ def build_saved_list_keyboard(mails: list) -> InlineKeyboardMarkup | None:
 def get_support_user_display(user=None) -> str:
     if SUPPORT_USERNAME:
         return f"@{SUPPORT_USERNAME}"
-    if user and getattr(user, "username", None):
-        return f"@{user.username}"
     return "সেট করা নেই"
 
 
@@ -1092,10 +1276,6 @@ def get_support_name_display(user=None) -> str:
     full_env = f"{SUPPORT_FIRST_NAME} {SUPPORT_LAST_NAME}".strip()
     if full_env and full_env != "Support":
         return full_env
-    if user:
-        full_u = f"{getattr(user, 'first_name', '') or ''} {getattr(user, 'last_name', '') or ''}".strip()
-        if full_u:
-            return full_u
     return SUPPORT_FIRST_NAME
 
 
@@ -1129,12 +1309,12 @@ def format_commands_help_card(user=None, is_admin: bool = False) -> str:
         "━━━━━━━━━━━━━━━━━━━━\n"
         "• `/start` — মেইন মেনু চালু করে\n"
         "• `/plans` — Free, 7-Day Trial ও Premium প্ল্যান দেখায়\n"
-        "• `/stats` — আপনার নিজস্ব প্ল্যান ও মেইল কাউন্টার দেখায়\n"
-        "• `/saved` — আপনার নিজস্ব সেভ করা মেইল দেখায়\n"
-        "• `/code <user>` — আপনার সেভ মেইলের OTP আনে (`/code x1`)\n"
-        "• `/edituser <old> <new>` — আপনার ইউজারনেম বদলায়\n"
-        "• `/del <user>` — আপনার সেভ মেইল ডিলিট করে\n"
-        "• `/check` — আপনার সেভ মেইল সচল কি না চেক করে\n"
+        "• `/stats` — আপনার বর্তমান প্ল্যান ও মেইল কাউন্টার দেখায়\n"
+        "• `/saved` — আপনার সেভ করা মেইল দেখায়\n"
+        "• `/code <user>` — সেভ মেইলের OTP আনে (`/code x1`)\n"
+        "• `/edituser <old> <new>` — ইউজারনেম বদলায়\n"
+        "• `/del <user>` — সেভ মেইল ডিলিট করে\n"
+        "• `/check` — সেভ মেইল সচল কি না চেক করে\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "**কোনো প্রয়োজন বা দরকার হলে এখানে নক দিন।**"
     )
@@ -1143,39 +1323,72 @@ def format_commands_help_card(user=None, is_admin: bool = False) -> str:
 
     return (
         f"{base}\n\n"
-        "🛡️ **ADMIN COMMANDS (ABOUT / ADMIN VIEW)**\n"
+        "🛡️ **ADMIN COMMANDS**\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "• `/add <user_id...>` — ইউজার অ্যাক্সেস যুক্ত করে\n"
+        "• `/add <user_id...>` — ইউজার অ্যাক্সেস যুক্ত করে (প্ল্যান লিস্ট ছাড়া)\n"
         "• `/remove <user_id...>` — ইউজার অ্যাক্সেস রিমুভ করে\n"
-        "• `/users` — বর্তমান অনুমোদিত ইউজার লিস্ট দেখায়\n"
+        "• `/removesub <user_id>` — ইউজারের সাবস্ক্রিপশন বাতিল করে\n"
+        "• `/block <user_id>` — ইউজারকে ব্লক করে\n"
+        "• `/unblock <user_id>` — ইউজারকে আনব্লক করে\n"
+        "• `/broadcast <news/msg>` — সবাইকে খবর বা নিউজ পাঠায়\n"
+        "• `/users` — টোটাল ইউজার ও প্ল্যান ব্রেকডাউন দেখায়\n"
         "• Invoice চ্যানেলে **Approve / Reject** বাটনে ক্লিক করে প্ল্যান চালু/বাতিল করুন।"
     )
 
 
-def format_main_menu_card(user_id: int, total: int, title: str = "Mail inbox bot", user=None) -> str:
+def format_main_menu_card(
+    user_id: int,
+    total: int,
+    title: str = "Mail inbox bot",
+    user=None,
+    is_first_time: bool = False,
+) -> str:
     uname_disp = get_support_user_display(user)
+    user_name = get_user_display_name(user)
     plan_info = get_effective_plan(user_id)
-    plan_badge = plan_info["label"]
-    if plan_info["plan"] == "trial_7":
+
+    if plan_info["plan"] == "added_unlimited":
+        plan_badge = "Added Access"
+    elif plan_info["plan"] == "trial_7":
         plan_badge = f"7-Day Trial (Day {plan_info['day_number']}/7)"
     elif plan_info["expires_at"]:
         rem_days = max(1, int((plan_info["expires_at"] - time.time()) // 86400) + 1)
         plan_badge = f"{plan_info['label']} ({rem_days}d left)"
+    else:
+        plan_badge = plan_info["label"]
 
+    welcome_prefix = f"👋 স্বাগতম, **{user_name}**!\n\n" if is_first_time else f"👤 **User:** **{user_name}**\n"
+
+    lines = [
+        f"{welcome_prefix}👑 **{title}**",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"• **Bot Name:** **{BOT_NAME}**",
+        f"• **Active Plan:** `{plan_badge}`",
+        f"• **Help Line:** `{uname_disp}`",
+        f"• **Saved Mails:** **{total}** টি",
+        "━━━━━━━━━━━━━━━━━━━━",
+        "• **Hotmail/Outlook:** `mail|refresh_token|client_id`",
+        "• **Gmail:** `user@gmail.com|app_password`",
+    ]
+    if not plan_info["is_added_user"]:
+        lines.append(f"• **15-Day / 30-Day:** `${PRICE_15_DAYS:.2f}` / `${PRICE_30_DAYS:.2f}` (`1$ = {USD_RATE:g} ৳`)")
+    lines.extend([
+        "━━━━━━━━━━━━━━━━━━━━",
+        "**কোনো প্রয়োজন বা দরকার হলে এখানে নক দিন।**",
+    ])
+    return "\n".join(lines)
+
+
+def format_added_user_plan_notice(user_id: int) -> str:
+    user_mails = get_all_saved_mails(owner_id=user_id)
     return (
-        f"👑 **{title}**\n"
+        "👑 **ADDED ACCESS**\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"• **Bot Name:** **{BOT_NAME}**\n"
-        f"• **Active Plan:** `{plan_badge}`\n"
-        f"• **Help Line:** `{uname_disp}`\n"
-        f"• **USD Rate:** `1$ = {USD_RATE:g} ৳`\n"
-        f"• **Your Saved Mails:** **{total}** টি\n"
+        "• **Status:** `Active Access`\n"
+        f"• **Saved Mails:** **{len(user_mails)}** টি\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "• **Hotmail/Outlook:** `mail|refresh_token|client_id`\n"
-        "• **Gmail:** `user@gmail.com|app_password`\n"
-        f"• **15-Day / 30-Day:** `${PRICE_15_DAYS:.2f}` / `${PRICE_30_DAYS:.2f}`\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "**কোনো প্রয়োজন বা দরকার হলে এখানে নক দিন।**"
+        "আপনার অ্যাকাউন্টে সরাসরি অ্যাক্সেস চালু আছে; কোনো প্ল্যান কেনার প্রয়োজন নেই।"
     )
 
 
@@ -1250,10 +1463,10 @@ def format_hotmail_hub_card(total_hotmail: int, user_id: int) -> str:
         "📧 **HOTMAIL / OUTLOOK**\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"• **Plan:** `{plan_info['label']}`\n"
-        f"• **Your Saved Mail:** **{total_hotmail}** টি\n"
+        f"• **Saved Mail:** **{total_hotmail}** টি\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "• **Bulk Mail:** একসাথে অনেক মেইল দিয়ে OTP দেখুন\n"
-        "• **Single Mail:** আপনার সেভ মেইল বা One Time Use দিয়ে কাজ করুন"
+        "• **Single Mail:** সেভ মেইল বা One Time Use দিয়ে কাজ করুন"
     )
 
 
@@ -1261,7 +1474,7 @@ def format_gmail_section_card(gmail_mails: list) -> str:
     lines = [
         "✉️ **GMAIL**",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"• **Your Saved Gmail:** **{len(gmail_mails)}** টি",
+        f"• **Saved Gmail:** **{len(gmail_mails)}** টি",
         "━━━━━━━━━━━━━━━━━━━━",
         "• ফরম্যাট: `user@gmail.com|app_password`",
     ]
@@ -1278,7 +1491,7 @@ def format_single_mail_section_card(hotmail_mails: list) -> str:
     lines = [
         "✉️ **SINGLE MAIL**",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"• **Your Saved Mail:** **{len(hotmail_mails)}** টি",
+        f"• **Saved Mail:** **{len(hotmail_mails)}** টি",
         "━━━━━━━━━━━━━━━━━━━━",
     ]
     if hotmail_mails:
@@ -1287,7 +1500,7 @@ def format_single_mail_section_card(hotmail_mails: list) -> str:
             addr = item.get("email", "N/A")
             lines.append(f"• 👤 `{uname}` — `{addr}`")
     else:
-        lines.append("• আপনার কোনো সেভ করা মেইল নেই।")
+        lines.append("• কোনো সেভ করা মেইল নেই।")
     lines.extend([
         "━━━━━━━━━━━━━━━━━━━━",
         "• সেভ করা মেইলের বাটনে চাপুন বা মেইল পাঠিয়ে **Save** করুন।",
@@ -1390,7 +1603,7 @@ def format_payment_instructions(method_code: str, plan_key: str) -> tuple[str, s
     plan_label = "15-Day Plan" if plan_key == "pro_15" else "30-Day Unlimited Plan"
 
     if method_code == "bkash":
-        acc_line = f"`{BKASH_NUMBER}`" if BKASH_NUMBER else "`সেট করা নেই (BKASH_NUMBER)`"
+        acc_line = f"`{BKASH_NUMBER}`" if BKASH_NUMBER else "`সেট করা নেই`"
         msg = (
             "💖 **BKASH PAYMENT**\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
@@ -1399,12 +1612,12 @@ def format_payment_instructions(method_code: str, plan_key: str) -> tuple[str, s
             f"• **Amount:** **`${usd_amt:.2f}`** (`{bdt_amt:g} ৳` @ `{USD_RATE:g} ৳/$`)\n"
             f"• **bKash Number:** {acc_line}\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "পেমেন্ট করে **Screenshot** পাঠান (TrxID লাগবে না; শুধু Screenshot পাঠালেই ইনভয়েস তৈরি হবে)।"
+            "পেমেন্ট করে **Screenshot** পাঠান।"
         )
         return "bKash", msg
 
     if method_code == "nagad":
-        acc_line = f"`{NAGAD_NUMBER}`" if NAGAD_NUMBER else "`সেট করা নেই (NAGAD_NUMBER)`"
+        acc_line = f"`{NAGAD_NUMBER}`" if NAGAD_NUMBER else "`সেট করা নেই`"
         msg = (
             "🧡 **NAGAD PAYMENT**\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
@@ -1413,11 +1626,11 @@ def format_payment_instructions(method_code: str, plan_key: str) -> tuple[str, s
             f"• **Amount:** **`${usd_amt:.2f}`** (`{bdt_amt:g} ৳` @ `{USD_RATE:g} ৳/$`)\n"
             f"• **Nagad Number:** {acc_line}\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "পেমেন্ট করে **Screenshot** পাঠান (TrxID লাগবে না; শুধু Screenshot পাঠালেই ইনভয়েস তৈরি হবে)।"
+            "পেমেন্ট করে **Screenshot** পাঠান।"
         )
         return "Nagad", msg
 
-    acc_line = f"`{BINANCE_UID}`" if BINANCE_UID else "`সেট করা নেই (BINANCE_UID)`"
+    acc_line = f"`{BINANCE_UID}`" if BINANCE_UID else "`সেট করা নেই`"
     msg = (
         "🟡 **BINANCE PAYMENT**\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
@@ -1426,7 +1639,7 @@ def format_payment_instructions(method_code: str, plan_key: str) -> tuple[str, s
         f"• **Amount:** **`${usd_amt:.2f}`** (`{bdt_amt:g} ৳` @ `{USD_RATE:g} ৳/$`)\n"
         f"• **Binance UID:** {acc_line}\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "পেমেন্ট করে **Screenshot** পাঠান (TrxID লাগবে না; শুধু Screenshot পাঠালেই ইনভয়েস তৈরি হবে)।"
+        "পেমেন্ট করে **Screenshot** পাঠান।"
     )
     return "Binance UID", msg
 
@@ -1460,9 +1673,13 @@ async def send_support_contact(target_message, user=None):
 
 
 async def check_and_enforce_trial_lifecycle(bot, user_id: int):
-    if ADMIN_ID != 0 and user_id == ADMIN_ID:
+    uid = int(user_id)
+    if ADMIN_ID != 0 and uid == int(ADMIN_ID):
         return
-    sub = get_user_sub(user_id)
+    if is_manually_added_user(uid):
+        return
+
+    sub = get_user_sub(uid)
     if not sub or sub.get("plan") != "trial_7":
         return
 
@@ -1473,43 +1690,52 @@ async def check_and_enforce_trial_lifecycle(bot, user_id: int):
 
     if now < expires_at and elapsed_days >= TRIAL_NOTICE_DAY and not sub.get("notice_sent"):
         sub["notice_sent"] = True
-        save_user_sub(user_id, sub)
+        save_user_sub(uid, sub)
         try:
             await bot.send_message(
-                chat_id=user_id,
+                chat_id=uid,
                 text=(
                     "⚠️ **৭ দিনের ট্রায়াল নোটিশ (৬ষ্ঠ দিন):**\n"
                     "আপনার 7-Day Trial শেষ হতে আর অল্প সময় বাকি।\n"
                     "৭ দিন শেষ হলে প্রিমিয়াম না নিলে আপনার সেভ করা মেইলগুলো **অটো রিমুভ** হয়ে যাবে।"
                 ),
-                reply_markup=build_locked_upgrade_keyboard(),
+                reply_markup=build_locked_upgrade_keyboard(uid),
                 parse_mode="Markdown",
             )
         except Exception as e:
-            logger.warning(f"Trial day-6 notice failed for {user_id}: {e}")
+            logger.warning(f"Trial day-6 notice failed for {uid}: {e}")
 
     if now >= expires_at:
-        removed_count = delete_user_saved_mails(user_id)
+        removed_count = delete_user_saved_mails(uid)
         sub["plan"] = "free"
         sub["expired_at"] = now
-        save_user_sub(user_id, sub)
+        save_user_sub(uid, sub)
         try:
             await bot.send_message(
-                chat_id=user_id,
+                chat_id=uid,
                 text=(
                     "⏰ **৭ দিনের ট্রায়াল শেষ হয়েছে:**\n"
                     f"আপনার **{removed_count}** টি সেভ করা মেইল অটো রিমুভ করা হয়েছে।\n"
                     "বটের পূর্ণ অ্যাক্সেস পেতে **15-Day** বা **30-Day Premium Plan** নিন।"
                 ),
-                reply_markup=build_locked_upgrade_keyboard(),
+                reply_markup=build_locked_upgrade_keyboard(uid),
                 parse_mode="Markdown",
             )
         except Exception as e:
-            logger.warning(f"Trial expiry notice failed for {user_id}: {e}")
+            logger.warning(f"Trial expiry notice failed for {uid}: {e}")
 
 
 async def send_plans_menu(target_message, user_id: int):
-    plan_info = get_effective_plan(user_id)
+    uid = int(user_id)
+    if is_manually_added_user(uid):
+        await target_message.reply_text(
+            format_added_user_plan_notice(uid),
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🆘 Help Line", callback_data="menu_support")]]),
+            parse_mode="Markdown",
+        )
+        return
+
+    plan_info = get_effective_plan(uid)
     bdt_15 = get_plan_bdt_price("pro_15")
     bdt_30 = get_plan_bdt_price("pro_30")
 
@@ -1549,7 +1775,7 @@ async def send_hotmail_hub(target_message, uid: int):
     if not is_section_unlocked(uid, "hotmail_hub"):
         await target_message.reply_text(
             format_locked_card("Hotmail / Outlook", uid),
-            reply_markup=build_locked_upgrade_keyboard(),
+            reply_markup=build_locked_upgrade_keyboard(uid),
             parse_mode="Markdown",
         )
         return
@@ -1566,7 +1792,7 @@ async def send_gmail_section(target_message, uid: int):
     if not is_section_unlocked(uid, "gmail"):
         await target_message.reply_text(
             format_locked_card("Gmail", uid),
-            reply_markup=build_locked_upgrade_keyboard(),
+            reply_markup=build_locked_upgrade_keyboard(uid),
             parse_mode="Markdown",
         )
         return
@@ -1584,7 +1810,7 @@ async def send_single_mail_section(target_message, uid: int):
     if not is_section_unlocked(uid, "single"):
         await target_message.reply_text(
             format_locked_card("Single Mail", uid),
-            reply_markup=build_locked_upgrade_keyboard(),
+            reply_markup=build_locked_upgrade_keyboard(uid),
             parse_mode="Markdown",
         )
         return
@@ -1592,7 +1818,7 @@ async def send_single_mail_section(target_message, uid: int):
     hotmail_mails = get_hotmail_saved_mails(owner_id=uid)
     await target_message.reply_text(
         format_single_mail_section_card(hotmail_mails),
-        reply_markup=build_single_mail_section_keyboard(hotmail_mails),
+        reply_markup=build_single_mail_section_keyboard(hotmail_mails, user_id=uid),
         parse_mode="Markdown",
     )
 
@@ -1610,7 +1836,7 @@ async def send_bulk_section(target_message, uid: int):
     if not is_section_unlocked(uid, "bulk"):
         await target_message.reply_text(
             format_locked_card("Bulk Mail", uid),
-            reply_markup=build_locked_upgrade_keyboard(),
+            reply_markup=build_locked_upgrade_keyboard(uid),
             parse_mode="Markdown",
         )
         return
@@ -1624,22 +1850,19 @@ async def send_bulk_section(target_message, uid: int):
 
 def format_saved_summary_text(mails: list) -> str:
     total = len(mails)
-    db_mode = "Per-User File + MongoDB" if MONGODB_URI else "Per-User Private File"
     if not mails:
         return (
             "📂 **SAVED ACCOUNTS**\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            f"• **Storage:** `{db_mode}`\n"
-            "• **Your Mail:** **0** টি\n"
+            "• **Saved Mail:** **0** টি\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "আপনার কোনো মেইল সেভ করা নেই।"
+            "কোনো মেইল সেভ করা নেই।"
         )
 
     lines = [
         "📂 **SAVED ACCOUNTS**",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"• **Storage:** `{db_mode}`",
-        f"• **Your Mail:** **{total}** টি",
+        f"• **Saved Mail:** **{total}** টি",
         "━━━━━━━━━━━━━━━━━━━━",
     ]
     for item in mails:
@@ -1659,7 +1882,7 @@ async def open_saved_account_by_username(target_message, uid: int, username: str
     item = get_mail_by_username(username, owner_id=uid)
     if not item:
         await target_message.reply_text(
-            f"❌ আপনার আইডিতে `{username}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি। `/saved` লিখে আপনার সেভ করা ইউজারনেম দেখুন।",
+            f"❌ `{username}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি। `/saved` লিখে সেভ করা ইউজারনেম দেখুন।",
             parse_mode="Markdown",
         )
         return
@@ -1694,12 +1917,18 @@ async def open_saved_account_by_username(target_message, uid: int, username: str
     message_to_rec_id[card_msg.message_id] = rec_id
 
 
-async def show_main_menu(target_message, uid: int, title: str = "Mail inbox bot", user=None):
+async def show_main_menu(
+    target_message,
+    uid: int,
+    title: str = "Mail inbox bot",
+    user=None,
+    is_first_time: bool = False,
+):
     active_section.pop(uid, None)
     awaiting_payment_proof.pop(uid, None)
     total = len(get_all_saved_mails(owner_id=uid))
     await target_message.reply_text(
-        format_main_menu_card(uid, total, title=title, user=user),
+        format_main_menu_card(uid, total, title=title, user=user, is_first_time=is_first_time),
         reply_markup=build_bottom_reply_keyboard(),
         parse_mode="Markdown",
     )
@@ -1759,6 +1988,9 @@ async def dispatch_invoice_to_channel(bot, inv_data: dict, photo_file_id: str | 
 
 
 async def send_direct_stars_invoice(bot, chat_id: int, plan_key: str):
+    if is_manually_added_user(chat_id):
+        await bot.send_message(chat_id=chat_id, text=format_added_user_plan_notice(chat_id), parse_mode="Markdown")
+        return
     stars_amt = get_plan_stars_amount(plan_key)
     usd_amt = get_plan_usd_price(plan_key)
     bdt_amt = get_plan_bdt_price(plan_key)
@@ -1778,10 +2010,15 @@ async def send_direct_stars_invoice(bot, chat_id: int, plan_key: str):
 async def handle_pre_checkout(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.pre_checkout_query
     if query:
+        if is_user_blocked(query.from_user.id):
+            await query.answer(ok=False, error_message="ডাইরেক এডমিনের সাথে যোগাযোগ করুন")
+            return
         await query.answer(ok=True)
 
 
 async def handle_successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await reject_if_blocked(update):
+        return
     uid = update.effective_user.id
     sp = update.message.successful_payment if update.message else None
     if not sp:
@@ -1898,7 +2135,11 @@ async def refresh_bulk_in_place(bulk_id: str, target_msg, requester_uid: int):
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
+    if await reject_if_blocked(update):
+        return
+    user = update.effective_user
+    uid = int(user.id)
+    is_first_time = record_user_seen(user)
     await check_and_enforce_trial_lifecycle(context.bot, uid)
     if not is_authorized(uid):
         await update.message.reply_text(
@@ -1906,11 +2147,21 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown",
         )
         return
-    await show_main_menu(update.message, uid, title="Mail inbox bot", user=update.effective_user)
+    await show_main_menu(
+        update.message,
+        uid,
+        title="Mail inbox bot",
+        user=user,
+        is_first_time=is_first_time,
+    )
 
 
 async def cmd_plans(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
+    if await reject_if_blocked(update):
+        return
+    user = update.effective_user
+    uid = int(user.id)
+    record_user_seen(user)
     await check_and_enforce_trial_lifecycle(context.bot, uid)
     if not is_authorized(uid):
         return
@@ -1918,7 +2169,11 @@ async def cmd_plans(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
+    if await reject_if_blocked(update):
+        return
+    user = update.effective_user
+    uid = int(user.id)
+    record_user_seen(user)
     await check_and_enforce_trial_lifecycle(context.bot, uid)
     if not is_authorized(uid):
         await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
@@ -1928,26 +2183,27 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     gmail_count = len(get_gmail_saved_mails(mails))
     hotmail_count = len(get_hotmail_saved_mails(mails))
     plan_info = get_effective_plan(uid)
-    db_mode = "Per-User File + MongoDB" if MONGODB_URI else "Per-User Private File"
 
     await update.message.reply_text(
         "📊 **BOT STATS**\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"• **Bot:** **{BOT_NAME}**\n"
-        f"• **Your Plan:** `{plan_info['label']}`\n"
-        f"• **USD Rate:** `1$ = {USD_RATE:g} ৳`\n"
-        f"• **Storage:** `{db_mode}`\n"
-        f"• **Your Saved:** **{len(mails)}** টি\n"
-        f"• **Your Hotmail/Outlook:** **{hotmail_count}** টি\n"
-        f"• **Your Gmail:** **{gmail_count}** টি\n"
-        f"• **Invoice Channel:** `{'Active' if INVOICE_CHANNEL_ID else 'Not Set'}`",
+        f"• **User:** **{get_user_display_name(user)}**\n"
+        f"• **Plan:** `{plan_info['label']}`\n"
+        f"• **Saved Mails:** **{len(mails)}** টি\n"
+        f"• **Hotmail/Outlook:** **{hotmail_count}** টি\n"
+        f"• **Gmail:** **{gmail_count}** টি",
         reply_markup=build_bottom_reply_keyboard(),
         parse_mode="Markdown",
     )
 
 
 async def cmd_bulk(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
+    if await reject_if_blocked(update):
+        return
+    user = update.effective_user
+    uid = int(user.id)
+    record_user_seen(user)
     await check_and_enforce_trial_lifecycle(context.bot, uid)
     if not is_authorized(uid):
         return
@@ -1955,71 +2211,266 @@ async def cmd_bulk(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_commands_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
+    if await reject_if_blocked(update):
+        return
+    user = update.effective_user
+    uid = int(user.id)
+    record_user_seen(user)
     if not is_authorized(uid):
         return
-    is_adm = ADMIN_ID != 0 and uid == ADMIN_ID
+    is_adm = ADMIN_ID != 0 and uid == int(ADMIN_ID)
     await update.message.reply_text(
-        format_commands_help_card(update.effective_user, is_admin=is_adm),
+        format_commands_help_card(user, is_admin=is_adm),
         reply_markup=build_bottom_reply_keyboard(),
         parse_mode="Markdown",
     )
 
 
 async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if ADMIN_ID == 0 or update.effective_user.id != ADMIN_ID:
+    if ADMIN_ID == 0 or int(update.effective_user.id) != int(ADMIN_ID):
         return
     if not context.args:
         await update.message.reply_text("ব্যবহার: `/add 111111 222222`", parse_mode="Markdown")
         return
 
     users_data = load_json(USERS_FILE, {"allowed_users": []})
-    current = set(users_data.get("allowed_users", []))
+    current = set(int(x) for x in users_data.get("allowed_users", []) if str(x).isdigit())
     added = []
     for arg in context.args:
-        clean = arg.replace(",", "").strip()
-        if clean.isdigit():
-            uid = int(clean)
+        uid = _clean_user_id_arg(arg)
+        if uid and uid != int(ADMIN_ID):
+            set_user_blocked(uid, False)
             current.add(uid)
             added.append(uid)
 
     users_data["allowed_users"] = sorted(current)
     save_json(USERS_FILE, users_data)
-    await update.message.reply_text(f"অ্যাক্সেস দেওয়া হয়েছে: {added}\nমোট সক্রিয় ইউজার: {len(current)}")
+    await update.message.reply_text(
+        f"✅ অ্যাড করা হয়েছে (প্ল্যান লিস্ট ছাড়া): `{added}`\nমোট অ্যাড ইউজার: **{len(current)}**",
+        parse_mode="Markdown",
+    )
 
 
 async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if ADMIN_ID == 0 or update.effective_user.id != ADMIN_ID:
+    if ADMIN_ID == 0 or int(update.effective_user.id) != int(ADMIN_ID):
         return
     if not context.args:
         await update.message.reply_text("ব্যবহার: `/remove 111111 222222`", parse_mode="Markdown")
         return
 
     users_data = load_json(USERS_FILE, {"allowed_users": []})
-    current = set(users_data.get("allowed_users", []))
+    current = set(int(x) for x in users_data.get("allowed_users", []) if str(x).isdigit())
     removed = []
     for arg in context.args:
-        clean = arg.replace(",", "").strip()
-        if clean.isdigit():
-            uid = int(clean)
-            if uid in current:
-                current.remove(uid)
-                removed.append(uid)
+        uid = _clean_user_id_arg(arg)
+        if uid and uid in current:
+            current.remove(uid)
+            removed.append(uid)
 
     users_data["allowed_users"] = sorted(current)
     save_json(USERS_FILE, users_data)
-    await update.message.reply_text(f"অ্যাক্সেস রিমুভ করা হয়েছে: {removed}\nমোট সক্রিয় ইউজার: {len(current)}")
+    await update.message.reply_text(
+        f"🗑️ রিমুভ করা হয়েছে: `{removed}`\nবাকি অ্যাড ইউজার: **{len(current)}**",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_removesub(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if ADMIN_ID == 0 or int(update.effective_user.id) != int(ADMIN_ID):
+        return
+    if not context.args:
+        await update.message.reply_text("ব্যবহার: `/removesub <user_id>`", parse_mode="Markdown")
+        return
+
+    uid = _clean_user_id_arg(context.args[0])
+    if not uid:
+        await update.message.reply_text("⚠️ সঠিক User ID দিন।", parse_mode="Markdown")
+        return
+
+    remove_user_subscription(uid)
+    await update.message.reply_text(
+        f"🚫 ইউজার `{uid}`-এর সাবস্ক্রিপশন বাতিল করা হয়েছে।",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if ADMIN_ID == 0 or int(update.effective_user.id) != int(ADMIN_ID):
+        return
+    if not context.args:
+        await update.message.reply_text("ব্যবহার: `/block <user_id>`", parse_mode="Markdown")
+        return
+
+    uid = _clean_user_id_arg(context.args[0])
+    if not uid or uid == int(ADMIN_ID):
+        await update.message.reply_text("⚠️ সঠিক User ID দিন।", parse_mode="Markdown")
+        return
+
+    set_user_blocked(uid, True)
+    await update.message.reply_text(
+        f"⛔ ইউজার `{uid}` ব্লক করা হয়েছে। সে আর বট ব্যবহার করতে পারবে না।",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if ADMIN_ID == 0 or int(update.effective_user.id) != int(ADMIN_ID):
+        return
+    if not context.args:
+        await update.message.reply_text("ব্যবহার: `/unblock <user_id>`", parse_mode="Markdown")
+        return
+
+    uid = _clean_user_id_arg(context.args[0])
+    if not uid:
+        await update.message.reply_text("⚠️ সঠিক User ID দিন।", parse_mode="Markdown")
+        return
+
+    set_user_blocked(uid, False)
+    await update.message.reply_text(
+        f"✅ ইউজার `{uid}` আনব্লক করা হয়েছে।",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if ADMIN_ID == 0 or int(update.effective_user.id) != int(ADMIN_ID):
+        return
+
+    news_text = " ".join(context.args).strip() if context.args else ""
+    replied = update.message.reply_to_message if update.message else None
+    photo_list = (replied.photo if replied else None) or (update.message.photo if update.message else None) or []
+    photo_file_id = photo_list[-1].file_id if photo_list else None
+
+    if not news_text and replied:
+        news_text = (replied.text or replied.caption or "").strip()
+
+    if not news_text and not photo_file_id:
+        await update.message.reply_text(
+            "📢 **BROADCAST ব্যবহারের নিয়ম:**\n"
+            "• `/broadcast আপনার খবর বা নিউজ এখানে লিখুন`\n"
+            "• অথবা কোনো মেসেজ/ছবিতে **Reply** করে `/broadcast` লিখুন।",
+            parse_mode="Markdown",
+        )
+        return
+
+    target_uids = collect_all_target_user_ids(include_admin=False)
+    if not target_uids:
+        await update.message.reply_text("⚠️ ব্রডকাস্ট করার মতো কোনো ইউজার পাওয়া যায়নি।")
+        return
+
+    broadcast_body = (
+        f"📢 **{BOT_NAME} — NEWS / ANNOUNCEMENT**\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"{news_text}" if news_text else f"📢 **{BOT_NAME} — NEWS / ANNOUNCEMENT**"
+    )
+
+    status_msg = await update.message.reply_text(
+        f"📡 ব্রডকাস্ট শুরু হচ্ছে... মোট টার্গেট ইউজার: **{len(target_uids)}** জন।",
+        parse_mode="Markdown",
+    )
+
+    sent_ok = 0
+    sent_fail = 0
+
+    for uid in target_uids:
+        try:
+            if photo_file_id:
+                await context.bot.send_photo(
+                    chat_id=uid,
+                    photo=photo_file_id,
+                    caption=broadcast_body,
+                    parse_mode="Markdown",
+                )
+            else:
+                await context.bot.send_message(
+                    chat_id=uid,
+                    text=broadcast_body,
+                    parse_mode="Markdown",
+                )
+            sent_ok += 1
+        except Exception as e:
+            sent_fail += 1
+            logger.debug(f"Broadcast failed for {uid}: {e}")
+        await asyncio.sleep(0.05)
+
+    try:
+        await status_msg.edit_text(
+            "✅ **BROADCAST COMPLETE**\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"• **Bot:** **{BOT_NAME}**\n"
+            f"• **সফলভাবে পৌঁছেছে:** **{sent_ok}** জন\n"
+            f"• **ব্যর্থ / ব্লকড বা বন্ধ:** **{sent_fail}** জন",
+            parse_mode="Markdown",
+        )
+    except Exception:
+        pass
 
 
 async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if ADMIN_ID == 0 or update.effective_user.id != ADMIN_ID:
+    if ADMIN_ID == 0 or int(update.effective_user.id) != int(ADMIN_ID):
         return
-    users_data = load_json(USERS_FILE, {"allowed_users": []})
-    await update.message.reply_text(f"বর্তমান অ্যাক্সেস লিস্ট: {users_data.get('allowed_users', [])}")
+
+    known_map = load_json(KNOWN_USERS_FILE, {"users": {}}).get("users", {})
+    allowed_set = set(int(x) for x in load_json(USERS_FILE, {"allowed_users": []}).get("allowed_users", []) if str(x).isdigit())
+    blocked_set = set(int(x) for x in load_json(BLOCKED_USERS_FILE, {"blocked_users": []}).get("blocked_users", []) if str(x).isdigit())
+    subs_map = load_json(SUBS_FILE, {"users": {}}).get("users", {})
+
+    all_uids: set[int] = set()
+    for k in known_map.keys():
+        if str(k).isdigit():
+            all_uids.add(int(k))
+    for k in subs_map.keys():
+        if str(k).isdigit():
+            all_uids.add(int(k))
+    all_uids.update(allowed_set)
+    if ADMIN_ID != 0:
+        all_uids.discard(int(ADMIN_ID))
+
+    sub_taken_count = 0
+    added_without_sub_count = 0
+    trial_active_count = 0
+    full_free_count = 0
+
+    now = time.time()
+    for uid in sorted(all_uids):
+        sub = get_user_sub(uid)
+        has_active_paid = bool(
+            sub and sub.get("plan") in ("pro_15", "pro_30") and float(sub.get("expires_at") or 0) > now
+        )
+        has_active_trial = bool(
+            sub and sub.get("plan") == "trial_7" and float(sub.get("expires_at") or 0) > now
+        )
+
+        if has_active_paid:
+            sub_taken_count += 1
+        elif has_active_trial:
+            trial_active_count += 1
+        elif uid in allowed_set:
+            added_without_sub_count += 1
+        else:
+            full_free_count += 1
+
+    total_users = len(all_uids)
+    await update.message.reply_text(
+        "👥 **USERS OVERVIEW**\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"• **Bot:** **{BOT_NAME}**\n"
+        f"• **Total Users:** **{total_users}** জন\n"
+        f"• **Subscription নেওয়া:** **{sub_taken_count}** জন\n"
+        f"• **নিজে Add করা (Sub ছাড়া):** **{added_without_sub_count}** জন\n"
+        f"• **Free Trial ইউজ করছে:** **{trial_active_count}** জন\n"
+        f"• **Full Free ইউজ করছে:** **{full_free_count}** জন\n"
+        f"• **Blocked Users:** **{len(blocked_set)}** জন",
+        parse_mode="Markdown",
+    )
 
 
 async def cmd_saved(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
+    if await reject_if_blocked(update):
+        return
+    user = update.effective_user
+    uid = int(user.id)
+    record_user_seen(user)
     await check_and_enforce_trial_lifecycle(context.bot, uid)
     if not is_authorized(uid):
         await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
@@ -2027,7 +2478,7 @@ async def cmd_saved(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_section_unlocked(uid, "saved"):
         await update.message.reply_text(
             format_locked_card("Saved Accounts", uid),
-            reply_markup=build_locked_upgrade_keyboard(),
+            reply_markup=build_locked_upgrade_keyboard(uid),
             parse_mode="Markdown",
         )
         return
@@ -2041,7 +2492,11 @@ async def cmd_saved(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_edituser(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
+    if await reject_if_blocked(update):
+        return
+    user = update.effective_user
+    uid = int(user.id)
+    record_user_seen(user)
     if not is_authorized(uid):
         await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
         return
@@ -2056,7 +2511,7 @@ async def cmd_edituser(update: Update, context: ContextTypes.DEFAULT_TYPE):
     new_u = context.args[1].strip()
     updated = update_username_in_db(old_u, new_u, owner_id=uid)
     if not updated:
-        await update.message.reply_text(f"❌ আপনার আইডিতে `{old_u}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি।", parse_mode="Markdown")
+        await update.message.reply_text(f"❌ `{old_u}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি।", parse_mode="Markdown")
         return
 
     await update.message.reply_text(
@@ -2071,7 +2526,11 @@ async def cmd_edituser(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_del(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
+    if await reject_if_blocked(update):
+        return
+    user = update.effective_user
+    uid = int(user.id)
+    record_user_seen(user)
     if not is_authorized(uid):
         await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
         return
@@ -2088,7 +2547,7 @@ async def cmd_del(update: Update, context: ContextTypes.DEFAULT_TYPE):
         removed_item = remove_saved_mail_by_index(int(arg.replace("#", "")), owner_id=uid)
 
     if not removed_item:
-        await update.message.reply_text(f"⚠️ আপনার আইডিতে `{arg}` নামে কোনো সেভ করা মেইল পাওয়া যায়নি।", parse_mode="Markdown")
+        await update.message.reply_text(f"⚠️ `{arg}` নামে কোনো সেভ করা মেইল পাওয়া যায়নি।", parse_mode="Markdown")
         return
 
     await update.message.reply_text(
@@ -2098,7 +2557,11 @@ async def cmd_del(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
+    if await reject_if_blocked(update):
+        return
+    user = update.effective_user
+    uid = int(user.id)
+    record_user_seen(user)
     await check_and_enforce_trial_lifecycle(context.bot, uid)
     if not is_authorized(uid):
         await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
@@ -2121,7 +2584,7 @@ async def cmd_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not target:
         await update.message.reply_text(
-            f"❌ আপনার আইডিতে `{query_str}` নামে কোনো সেভ করা মেইল পাওয়া যায়নি। `/saved` লিখে আপনার সেভ করা ইউজারনেম দেখুন।",
+            f"❌ `{query_str}` নামে কোনো সেভ করা মেইল পাওয়া যায়নি। `/saved` লিখে সেভ করা ইউজারনেম দেখুন।",
             parse_mode="Markdown",
         )
         return
@@ -2155,7 +2618,11 @@ async def cmd_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
+    if await reject_if_blocked(update):
+        return
+    user = update.effective_user
+    uid = int(user.id)
+    record_user_seen(user)
     await check_and_enforce_trial_lifecycle(context.bot, uid)
     if not is_authorized(uid):
         await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
@@ -2163,7 +2630,7 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     mails = get_all_saved_mails(owner_id=uid)
     if not mails:
-        await update.message.reply_text("চেক করার মতো আপনার কোনো সেভ করা মেইল নেই। আগে মেইল পাঠিয়ে **Save** করুন।", parse_mode="Markdown")
+        await update.message.reply_text("চেক করার মতো কোনো সেভ করা মেইল নেই। আগে মেইল পাঠিয়ে **Save** করুন।", parse_mode="Markdown")
         return
 
     await update.message.reply_text(format_check_all_card(mails), parse_mode="Markdown")
@@ -2208,15 +2675,19 @@ async def refresh_record_in_place(rec_id: str, context: ContextTypes.DEFAULT_TYP
 
 
 async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await reject_if_blocked(update):
+        return
     query = update.callback_query
     await query.answer()
-    uid = query.from_user.id
+    user = query.from_user
+    uid = int(user.id)
+    record_user_seen(user)
     await check_and_enforce_trial_lifecycle(context.bot, uid)
 
     data = query.data or ""
 
     if data.startswith("inv_app_") or data.startswith("inv_rej_"):
-        if ADMIN_ID != 0 and uid != ADMIN_ID:
+        if ADMIN_ID == 0 or uid != int(ADMIN_ID):
             await query.answer("শুধুমাত্র অ্যাডমিন Approve/Reject করতে পারবেন।", show_alert=True)
             return
 
@@ -2261,7 +2732,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         f"• **Invoice ID:** `{inv_id}`\n"
                         "সঠিক স্ক্রিনশট দিয়ে আবার চেষ্টা করুন অথবা Help Line-এ যোগাযোগ করুন।"
                     ),
-                    reply_markup=build_locked_upgrade_keyboard(),
+                    reply_markup=build_locked_upgrade_keyboard(target_uid),
                     parse_mode="Markdown",
                 )
             except Exception as e:
@@ -2294,11 +2765,14 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_plans_menu(query.message, uid)
 
     elif data == "start_trial_7":
+        if is_manually_added_user(uid):
+            await query.message.reply_text(format_added_user_plan_notice(uid), parse_mode="Markdown")
+            return
         plan_info = get_effective_plan(uid)
         if plan_info.get("trial_used"):
             await query.message.reply_text(
                 "⚠️ আপনি ইতিমধ্যে 7-Day Trial ব্যবহার করেছেন। Premium Plan বেছে নিন।",
-                reply_markup=build_locked_upgrade_keyboard(),
+                reply_markup=build_locked_upgrade_keyboard(uid),
                 parse_mode="Markdown",
             )
             return
@@ -2321,6 +2795,9 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data in ("choose_plan_pro_15", "choose_plan_pro_30"):
+        if is_manually_added_user(uid):
+            await query.message.reply_text(format_added_user_plan_notice(uid), parse_mode="Markdown")
+            return
         plan_key = data.replace("choose_plan_", "", 1)
         plan_title = "15-Day Plan" if plan_key == "pro_15" else "30-Day Unlimited Plan"
         usd_amt = get_plan_usd_price(plan_key)
@@ -2333,6 +2810,9 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data.startswith("pay_"):
+        if is_manually_added_user(uid):
+            await query.message.reply_text(format_added_user_plan_notice(uid), parse_mode="Markdown")
+            return
         parts = data.split("_", 2)
         method_code = parts[1] if len(parts) > 1 else "bkash"
         plan_key = parts[2] if len(parts) > 2 else "pro_15"
@@ -2370,13 +2850,13 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_bulk_section(query.message, uid)
 
     elif data == "back_start":
-        await show_main_menu(query.message, uid, title="Mail inbox bot", user=query.from_user)
+        await show_main_menu(query.message, uid, title="Mail inbox bot", user=user, is_first_time=False)
 
     elif data == "menu_saved":
         if not is_section_unlocked(uid, "saved"):
             await query.message.reply_text(
                 format_locked_card("Saved Accounts", uid),
-                reply_markup=build_locked_upgrade_keyboard(),
+                reply_markup=build_locked_upgrade_keyboard(uid),
                 parse_mode="Markdown",
             )
             return
@@ -2388,15 +2868,15 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data == "menu_commands_help":
-        is_adm = ADMIN_ID != 0 and uid == ADMIN_ID
+        is_adm = ADMIN_ID != 0 and uid == int(ADMIN_ID)
         await query.message.reply_text(
-            format_commands_help_card(query.from_user, is_admin=is_adm),
+            format_commands_help_card(user, is_admin=is_adm),
             reply_markup=build_bottom_reply_keyboard(),
             parse_mode="Markdown",
         )
 
     elif data == "menu_support":
-        await send_support_contact(query.message, user=query.from_user)
+        await send_support_contact(query.message, user=user)
 
     elif data.startswith("bref_"):
         bulk_id = data.replace("bref_", "", 1)
@@ -2424,7 +2904,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         uname = data.replace("acc_", "", 1).strip()
         item = get_mail_by_username(uname, owner_id=uid)
         if not item:
-            await query.message.reply_text(f"❌ আপনার আইডিতে `{uname}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি।", parse_mode="Markdown")
+            await query.message.reply_text(f"❌ `{uname}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি।", parse_mode="Markdown")
             return
         actual_u = item.get("username", uname)
         await query.message.reply_text(
@@ -2437,7 +2917,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         uname = data.replace("edit_u_", "", 1).strip()
         item = get_mail_by_username(uname, owner_id=uid)
         if not item:
-            await query.message.reply_text(f"❌ আপনার আইডিতে `{uname}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি।", parse_mode="Markdown")
+            await query.message.reply_text(f"❌ `{uname}` নামে কোনো অ্যাকাউন্ট পাওয়া যায়নি।", parse_mode="Markdown")
             return
         actual_u = item.get("username", uname)
         awaiting_edit_username[uid] = actual_u
@@ -2453,7 +2933,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if removed:
             await query.edit_message_text(f"🗑️ `{uname}` ডিলিট করা হয়েছে।", parse_mode="Markdown")
         else:
-            await query.message.reply_text(f"⚠️ আপনার আইডিতে `{uname}` ডিলিট করা যায়নি বা পাওয়া যায়নি।", parse_mode="Markdown")
+            await query.message.reply_text(f"⚠️ `{uname}` ডিলিট করা যায়নি বা পাওয়া যায়নি।", parse_mode="Markdown")
 
     elif data.startswith("save_"):
         rec_id = data.replace("save_", "", 1)
@@ -2464,7 +2944,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         prov = rec.get("provider") or detect_provider_from_line(rec["raw"])
         allowed, deny_msg = can_save_mail(uid, prov)
         if not allowed:
-            await query.message.reply_text(deny_msg, reply_markup=build_locked_upgrade_keyboard(), parse_mode="Markdown")
+            await query.message.reply_text(deny_msg, reply_markup=build_locked_upgrade_keyboard(uid), parse_mode="Markdown")
             return
         awaiting_username[uid] = dict(rec, owner_id=uid)
         await query.message.reply_text(
@@ -2494,7 +2974,11 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
+    if await reject_if_blocked(update):
+        return
+    user = update.effective_user
+    uid = int(user.id)
+    record_user_seen(user)
     await check_and_enforce_trial_lifecycle(context.bot, uid)
     if not is_authorized(uid):
         await update.message.reply_text("আপনার এই বট ব্যবহারের অনুমতি নেই।")
@@ -2505,18 +2989,19 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     photo_file_id = photo_list[-1].file_id if photo_list else None
 
     if uid in awaiting_payment_proof:
-        if not photo_file_id and text in REPLY_MENU_BUTTONS:
+        if is_manually_added_user(uid):
+            awaiting_payment_proof.pop(uid, None)
+        elif not photo_file_id and text in REPLY_MENU_BUTTONS:
             awaiting_payment_proof.pop(uid, None)
         elif not photo_file_id:
             await update.message.reply_text(
-                "⚠️ পেমেন্ট কনফার্ম করতে অনুগ্রহ করে **Screenshot** ছবি পাঠান (TrxID লাগবে না)।",
+                "⚠️ পেমেন্ট কনফার্ম করতে অনুগ্রহ করে **Screenshot** ছবি পাঠান।",
                 parse_mode="Markdown",
             )
             return
         else:
             pay_ctx = awaiting_payment_proof.pop(uid)
-            u_obj = update.effective_user
-            uname_str = f"@{u_obj.username}" if getattr(u_obj, "username", None) else (u_obj.first_name or str(uid))
+            uname_str = f"@{user.username}" if getattr(user, "username", None) else (user.first_name or str(uid))
             inv_id = f"INV{uid}_{int(time.time()) % 100000}"
 
             inv_record = {
@@ -2545,7 +3030,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             else:
                 await update.message.reply_text(
-                    "⚠️ ইনভয়েস চ্যানেলে পাঠানো যায়নি। `INVOICE_CHANNEL_ID` ও বটের অ্যাডমিন পারমিশন যাচাই করুন।",
+                    "⚠️ ইনভয়েস চ্যানেলে পাঠানো যায়নি। Help Line-এ যোগাযোগ করুন।",
                     reply_markup=build_bottom_reply_keyboard(),
                     parse_mode="Markdown",
                 )
@@ -2606,7 +3091,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         prov = rec.get("provider") or detect_provider_from_line(rec["raw"])
         allowed, deny_msg = can_save_mail(uid, prov)
         if not allowed:
-            await update.message.reply_text(deny_msg, reply_markup=build_locked_upgrade_keyboard(), parse_mode="Markdown")
+            await update.message.reply_text(deny_msg, reply_markup=build_locked_upgrade_keyboard(uid), parse_mode="Markdown")
             return
 
         add_saved_mail(
@@ -2627,7 +3112,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         temp_records[rec_id] = rec
 
         saved_msg = await update.message.reply_text(
-            "✅ **SAVED IN YOUR PRIVATE FILE**\n"
+            "✅ **SAVED**\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             f"• **Username:** `{username_label}`\n"
             f"• **Email:** `{rec['email']}`\n"
@@ -2656,7 +3141,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await cmd_commands_help(update, context)
         return
     if text in ("🆘 Help Line", "📞 Support"):
-        await send_support_contact(update.message, user=update.effective_user)
+        await send_support_contact(update.message, user=user)
         return
 
     sec = active_section.get(uid)
@@ -2664,7 +3149,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_section_unlocked(uid, "bulk"):
             await update.message.reply_text(
                 format_locked_card("Bulk Mail", uid),
-                reply_markup=build_locked_upgrade_keyboard(),
+                reply_markup=build_locked_upgrade_keyboard(uid),
                 parse_mode="Markdown",
             )
             return
@@ -2687,7 +3172,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_onetime and sec == "gmail" and not is_section_unlocked(uid, "gmail"):
         await update.message.reply_text(
             format_locked_card("Gmail", uid),
-            reply_markup=build_locked_upgrade_keyboard(),
+            reply_markup=build_locked_upgrade_keyboard(uid),
             parse_mode="Markdown",
         )
         return
@@ -2744,7 +3229,7 @@ def main():
         raise RuntimeError("BOT_TOKEN সেট করা নেই।")
     if ADMIN_ID == 0:
         logger.warning("ADMIN_ID is 0 or not a valid integer! Check Secrets.ADMIN_ID")
-    logger.info("Starting Mail inbox bot polling...")
+    logger.info(f"Starting {BOT_NAME} polling...")
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("plans", cmd_plans))
@@ -2754,6 +3239,10 @@ def main():
     app.add_handler(CommandHandler("help", cmd_commands_help))
     app.add_handler(CommandHandler("add", cmd_add))
     app.add_handler(CommandHandler("remove", cmd_remove))
+    app.add_handler(CommandHandler("removesub", cmd_removesub))
+    app.add_handler(CommandHandler("block", cmd_block))
+    app.add_handler(CommandHandler("unblock", cmd_unblock))
+    app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CommandHandler("users", cmd_users))
     app.add_handler(CommandHandler("saved", cmd_saved))
     app.add_handler(CommandHandler("edituser", cmd_edituser))
