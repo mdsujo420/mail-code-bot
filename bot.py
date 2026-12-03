@@ -130,6 +130,12 @@ REPLY_MENU_BUTTONS = {
 _mongo_client = None
 
 
+def is_admin_user(user_id: int | None) -> bool:
+    if user_id is None or ADMIN_ID == 0:
+        return False
+    return int(user_id) == int(ADMIN_ID)
+
+
 def _clean_user_id_arg(raw_arg: str) -> int | None:
     cleaned = re.sub(r"[^0-9]", "", (raw_arg or "").strip())
     if not cleaned:
@@ -290,7 +296,7 @@ def collect_all_target_user_ids(include_admin: bool = False) -> list[int]:
 
 
 def is_user_blocked(user_id: int) -> bool:
-    if ADMIN_ID != 0 and int(user_id) == int(ADMIN_ID):
+    if is_admin_user(user_id):
         return False
     bdata = load_json(BLOCKED_USERS_FILE, {"blocked_users": []})
     return int(user_id) in set(int(x) for x in bdata.get("blocked_users", []) if str(x).isdigit())
@@ -298,7 +304,7 @@ def is_user_blocked(user_id: int) -> bool:
 
 def set_user_blocked(user_id: int, blocked: bool) -> bool:
     uid = int(user_id)
-    if ADMIN_ID != 0 and uid == int(ADMIN_ID):
+    if is_admin_user(uid):
         return False
     bdata = load_json(BLOCKED_USERS_FILE, {"blocked_users": []})
     bset = set(int(x) for x in bdata.get("blocked_users", []) if str(x).isdigit())
@@ -313,7 +319,7 @@ def set_user_blocked(user_id: int, blocked: bool) -> bool:
 
 def is_manually_added_user(user_id: int) -> bool:
     uid = int(user_id)
-    if ADMIN_ID != 0 and uid == int(ADMIN_ID):
+    if is_admin_user(uid):
         return False
     udata = load_json(USERS_FILE, {"allowed_users": []})
     return uid in set(int(x) for x in udata.get("allowed_users", []) if str(x).isdigit())
@@ -349,7 +355,7 @@ async def reject_if_blocked(update: Update) -> bool:
 
 
 async def notify_user_action(bot, target_uid: int, text: str):
-    if not bot or not target_uid or (ADMIN_ID != 0 and int(target_uid) == int(ADMIN_ID)):
+    if not bot or not target_uid or is_admin_user(target_uid):
         return
     try:
         await bot.send_message(chat_id=int(target_uid), text=text, parse_mode="Markdown")
@@ -458,15 +464,16 @@ def activate_paid_plan_for_user(target_uid: int, plan_key: str) -> int:
 
 def get_effective_plan(user_id: int) -> dict:
     uid = int(user_id)
-    if ADMIN_ID != 0 and uid == int(ADMIN_ID):
+    if is_admin_user(uid):
         return {
-            "plan": "pro_30",
-            "label": "30-Day Unlimited",
+            "plan": "admin_unlimited",
+            "label": "Admin (No Subscription Required)",
             "expires_at": None,
             "trial_used": True,
             "day_number": 0,
             "notice_sent": False,
             "is_added_user": False,
+            "is_admin": True,
         }
 
     added_by_admin = is_manually_added_user(uid)
@@ -492,6 +499,7 @@ def get_effective_plan(user_id: int) -> dict:
                 "day_number": elapsed_days,
                 "notice_sent": bool(sub.get("notice_sent", False)),
                 "is_added_user": added_by_admin,
+                "is_admin": False,
             }
 
     if added_by_admin:
@@ -503,6 +511,7 @@ def get_effective_plan(user_id: int) -> dict:
             "day_number": 0,
             "notice_sent": False,
             "is_added_user": True,
+            "is_admin": False,
         }
 
     trial_used = bool(sub.get("trial_used", False)) if sub else False
@@ -514,6 +523,7 @@ def get_effective_plan(user_id: int) -> dict:
         "day_number": 0,
         "notice_sent": False,
         "is_added_user": False,
+        "is_admin": False,
     }
 
 
@@ -749,10 +759,10 @@ def remove_saved_mail_by_email(email_addr: str, owner_id: int):
 
 def is_authorized(user_id: int) -> bool:
     uid = int(user_id)
+    if is_admin_user(uid):
+        return True
     if is_user_blocked(uid):
         return False
-    if ADMIN_ID != 0 and uid == int(ADMIN_ID):
-        return True
     if is_manually_added_user(uid):
         return True
     plan_info = get_effective_plan(uid)
@@ -761,7 +771,7 @@ def is_authorized(user_id: int) -> bool:
 
 def is_section_unlocked(user_id: int, section_key: str) -> bool:
     uid = int(user_id)
-    if ADMIN_ID != 0 and uid == int(ADMIN_ID):
+    if is_admin_user(uid):
         return True
     plan_info = get_effective_plan(uid)
     if plan_info["plan"] in ("trial_7", "pro_15", "pro_30", "added_unlimited"):
@@ -771,6 +781,8 @@ def is_section_unlocked(user_id: int, section_key: str) -> bool:
 
 def can_save_mail(user_id: int, provider: str) -> tuple[bool, str]:
     uid = int(user_id)
+    if is_admin_user(uid):
+        return True, ""
     plan_info = get_effective_plan(uid)
     plan = plan_info["plan"]
     if plan == "free":
@@ -1142,7 +1154,7 @@ def build_bottom_reply_keyboard() -> ReplyKeyboardMarkup:
 
 
 def build_locked_upgrade_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
-    if user_id is not None and is_manually_added_user(user_id):
+    if user_id is not None and (is_admin_user(user_id) or is_manually_added_user(user_id)):
         return InlineKeyboardMarkup([
             [InlineKeyboardButton("🆘 Help Line", callback_data="menu_support")],
         ])
@@ -1236,7 +1248,7 @@ def build_hotmail_hub_keyboard(user_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton("⚡ One Time Use", callback_data="sec_onetime"),
         ],
     ]
-    if not is_manually_added_user(user_id):
+    if not is_admin_user(user_id) and not is_manually_added_user(user_id):
         rows[-1].append(InlineKeyboardButton("💎 Plans & Trial", callback_data="open_plans"))
     return InlineKeyboardMarkup(rows)
 
@@ -1265,7 +1277,7 @@ def build_single_mail_section_keyboard(hotmail_mails: list, user_id: int | None 
         rows.extend(build_mail_action_rows_for_user(uname))
 
     action_row = [InlineKeyboardButton("⚡ One Time Use", callback_data="sec_onetime")]
-    if user_id is None or not is_manually_added_user(user_id):
+    if user_id is None or (not is_admin_user(user_id) and not is_manually_added_user(user_id)):
         action_row.append(InlineKeyboardButton("💎 Plans & Trial", callback_data="open_plans"))
     rows.append(action_row)
     return InlineKeyboardMarkup(rows)
@@ -1295,6 +1307,7 @@ def build_onetime_mail_keyboard(rec_id: str) -> InlineKeyboardMarkup:
 def build_bulk_mail_keyboard(bulk_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
+            InlineKeyboardButton("💾 Save", callback_data=f"bsave_{bulk_id}"),
             InlineKeyboardButton("🔄 Refresh", callback_data=f"bref_{bulk_id}"),
             InlineKeyboardButton("🗑️ Delete", callback_data=f"bdel_{bulk_id}"),
         ],
@@ -1303,7 +1316,6 @@ def build_bulk_mail_keyboard(bulk_id: str) -> InlineKeyboardMarkup:
 
 def build_saved_mail_keyboard(rec_id: str, username: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"⚡ Code Option • {username}"[:36], callback_data=f"codeu_{username}")],
         [
             InlineKeyboardButton("🔄 Refresh", callback_data=f"ref_{rec_id}"),
             InlineKeyboardButton("🔐 Access Details", callback_data=f"acc_{username}"),
@@ -1317,7 +1329,6 @@ def build_saved_mail_keyboard(rec_id: str, username: str) -> InlineKeyboardMarku
 
 def build_access_card_keyboard(username: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"⚡ Code Option • {username}"[:36], callback_data=f"codeu_{username}")],
         [
             InlineKeyboardButton("✏️ Edit Username", callback_data=f"edit_u_{username}"),
             InlineKeyboardButton("🗑️ Delete", callback_data=f"delu_{username}"),
@@ -1418,7 +1429,9 @@ def format_main_menu_card(
     user_name = get_user_display_name(user)
     plan_info = get_effective_plan(user_id)
 
-    if plan_info["plan"] == "added_unlimited":
+    if plan_info.get("is_admin"):
+        plan_badge = "Admin Access (No Sub Needed)"
+    elif plan_info["plan"] == "added_unlimited":
         plan_badge = "Added Access"
     elif plan_info["plan"] == "trial_7":
         plan_badge = f"7-Day Trial (Day {plan_info['day_number']}/7)"
@@ -1441,7 +1454,7 @@ def format_main_menu_card(
         "• **Hotmail/Outlook:** `mail|refresh_token|client_id`",
         "• **Gmail:** `user@gmail.com|app_password`",
     ]
-    if not plan_info["is_added_user"]:
+    if not plan_info.get("is_admin") and not plan_info["is_added_user"]:
         lines.append(f"• **15-Day / 30-Day:** `${PRICE_15_DAYS:.2f}` / `${PRICE_30_DAYS:.2f}` (`1$ = {USD_RATE:g} ৳`)")
     lines.extend([
         "━━━━━━━━━━━━━━━━━━━━",
@@ -1450,8 +1463,18 @@ def format_main_menu_card(
     return "\n".join(lines)
 
 
-def format_added_user_plan_notice(user_id: int) -> str:
+def format_admin_or_added_plan_notice(user_id: int) -> str:
     user_mails = get_all_saved_mails(owner_id=user_id)
+    if is_admin_user(user_id):
+        return (
+            "🛡️ **ADMIN ACCESS**\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"• **Bot Name:** **{BOT_NAME}**\n"
+            "• **Status:** `Admin (No Subscription Required)`\n"
+            f"• **Saved Mails:** **{len(user_mails)}** টি\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "অ্যাডমিন অ্যাকাউন্টে কোনো সাবস্ক্রিপশন বা ট্রায়ালের প্রয়োজন নেই; সব ফিচার আনলিমিটেড চালু আছে।"
+        )
     return (
         "👑 **ADDED ACCESS**\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
@@ -1536,7 +1559,7 @@ def format_hotmail_hub_card(total_hotmail: int, user_id: int) -> str:
         f"• **Plan:** `{plan_info['label']}`\n"
         f"• **Saved Mail:** **{total_hotmail}** টি\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "• **Bulk Mail:** একসাথে অনেক মেইল দিয়ে OTP দেখুন\n"
+        "• **Bulk Mail:** একসাথে অনেক মেইল দিয়ে OTP দেখুন ও Save করুন\n"
         "• **Single Mail:** সেভ মেইল বা One Time Use দিয়ে কাজ করুন"
     )
 
@@ -1597,7 +1620,7 @@ def format_bulk_section_card() -> str:
         "• একাধিক মেইল লাইন পেস্ট করে সেন্ড করুন:\n"
         "  `mail@outlook.com|refresh_token|client_id`\n"
         "  অথবা `user@gmail.com|app_password`\n"
-        "• সাম্প্রতিক **১০ মিনিটের** নতুন কোড চেক করবে।"
+        "• সাম্প্রতিক **১০ মিনিটের** নতুন কোড চেক করবে ও প্রতিটি কার্ড থেকে **Save** করতে পারবেন।"
     )
 
 
@@ -1634,7 +1657,7 @@ def format_bulk_card(email_addr: str, codes: list, platform: str) -> str:
         f"• **Code:** {code_val}\n"
         f"• **Platform:** **{plat_val}**\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "_নতুন কোড এলে `Refresh` চাপুন বা রিপ্লাই দিন।_"
+        "_সেভ করতে `Save` চাপুন, নতুন কোড এলে `Refresh` চাপুন বা রিপ্লাই দিন।_"
     )
 
 
@@ -1856,9 +1879,7 @@ async def send_support_contact(target_message, user=None):
 
 async def check_and_enforce_trial_lifecycle(bot, user_id: int):
     uid = int(user_id)
-    if ADMIN_ID != 0 and uid == int(ADMIN_ID):
-        return
-    if is_manually_added_user(uid):
+    if is_admin_user(uid) or is_manually_added_user(uid):
         return
 
     sub = get_user_sub(uid)
@@ -1909,9 +1930,9 @@ async def check_and_enforce_trial_lifecycle(bot, user_id: int):
 
 async def send_plans_menu(target_message, user_id: int):
     uid = int(user_id)
-    if is_manually_added_user(uid):
+    if is_admin_user(uid) or is_manually_added_user(uid):
         await target_message.reply_text(
-            format_added_user_plan_notice(uid),
+            format_admin_or_added_plan_notice(uid),
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🆘 Help Line", callback_data="menu_support")]]),
             parse_mode="Markdown",
         )
@@ -2170,8 +2191,8 @@ async def dispatch_invoice_to_channel(bot, inv_data: dict, photo_file_id: str | 
 
 
 async def send_direct_stars_invoice(bot, chat_id: int, plan_key: str):
-    if is_manually_added_user(chat_id):
-        await bot.send_message(chat_id=chat_id, text=format_added_user_plan_notice(chat_id), parse_mode="Markdown")
+    if is_admin_user(chat_id) or is_manually_added_user(chat_id):
+        await bot.send_message(chat_id=chat_id, text=format_admin_or_added_plan_notice(chat_id), parse_mode="Markdown")
         return
     stars_amt = get_plan_stars_amount(plan_key)
     usd_amt = get_plan_usd_price(plan_key)
@@ -2400,7 +2421,7 @@ async def cmd_commands_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     record_user_seen(user)
     if not is_authorized(uid):
         return
-    is_adm = ADMIN_ID != 0 and uid == int(ADMIN_ID)
+    is_adm = is_admin_user(uid)
     await update.message.reply_text(
         format_commands_help_card(user, is_admin=is_adm),
         reply_markup=build_bottom_reply_keyboard(),
@@ -2409,7 +2430,7 @@ async def cmd_commands_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if ADMIN_ID == 0 or int(update.effective_user.id) != int(ADMIN_ID):
+    if not is_admin_user(update.effective_user.id):
         return
     if not context.args:
         await update.message.reply_text("ব্যবহার: `/add 111111 222222`", parse_mode="Markdown")
@@ -2420,7 +2441,7 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
     added = []
     for arg in context.args:
         uid = _clean_user_id_arg(arg)
-        if uid and uid != int(ADMIN_ID):
+        if uid and not is_admin_user(uid):
             set_user_blocked(uid, False)
             current.add(uid)
             added.append(uid)
@@ -2434,7 +2455,7 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if ADMIN_ID == 0 or int(update.effective_user.id) != int(ADMIN_ID):
+    if not is_admin_user(update.effective_user.id):
         return
     if not context.args:
         await update.message.reply_text("ব্যবহার: `/remove 111111 222222`", parse_mode="Markdown")
@@ -2458,7 +2479,7 @@ async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_removesub(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if ADMIN_ID == 0 or int(update.effective_user.id) != int(ADMIN_ID):
+    if not is_admin_user(update.effective_user.id):
         return
     if not context.args:
         await update.message.reply_text("ব্যবহার: `/removesub <user_id>`", parse_mode="Markdown")
@@ -2482,14 +2503,14 @@ async def cmd_removesub(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if ADMIN_ID == 0 or int(update.effective_user.id) != int(ADMIN_ID):
+    if not is_admin_user(update.effective_user.id):
         return
     if not context.args:
         await update.message.reply_text("ব্যবহার: `/block <user_id>`", parse_mode="Markdown")
         return
 
     uid = _clean_user_id_arg(context.args[0])
-    if not uid or uid == int(ADMIN_ID):
+    if not uid or is_admin_user(uid):
         await update.message.reply_text("⚠️ সঠিক User ID দিন।", parse_mode="Markdown")
         return
 
@@ -2506,7 +2527,7 @@ async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if ADMIN_ID == 0 or int(update.effective_user.id) != int(ADMIN_ID):
+    if not is_admin_user(update.effective_user.id):
         return
     if not context.args:
         await update.message.reply_text("ব্যবহার: `/unblock <user_id>`", parse_mode="Markdown")
@@ -2530,7 +2551,7 @@ async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if ADMIN_ID == 0 or int(update.effective_user.id) != int(ADMIN_ID):
+    if not is_admin_user(update.effective_user.id):
         return
 
     news_text = " ".join(context.args).strip() if context.args else ""
@@ -2604,7 +2625,7 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if ADMIN_ID == 0 or int(update.effective_user.id) != int(ADMIN_ID):
+    if not is_admin_user(update.effective_user.id):
         return
 
     await update.message.reply_text(
@@ -2836,7 +2857,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data or ""
 
     if data.startswith("adm_users_") or data.startswith("adm_block_") or data.startswith("adm_unblock_") or data.startswith("adm_remsub_"):
-        if ADMIN_ID == 0 or uid != int(ADMIN_ID):
+        if not is_admin_user(uid):
             await query.answer("শুধুমাত্র অ্যাডমিন এই অপশন ব্যবহার করতে পারবেন।", show_alert=True)
             return
 
@@ -2909,7 +2930,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if data.startswith("adm_block_"):
             target_id = _clean_user_id_arg(data.replace("adm_block_", "", 1))
-            if target_id and target_id != int(ADMIN_ID):
+            if target_id and not is_admin_user(target_id):
                 set_user_blocked(target_id, True)
                 await notify_user_action(
                     context.bot,
@@ -2948,7 +2969,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
     if data.startswith("inv_app_") or data.startswith("inv_rej_"):
-        if ADMIN_ID == 0 or uid != int(ADMIN_ID):
+        if not is_admin_user(uid):
             await query.answer("শুধুমাত্র অ্যাডমিন Approve/Reject করতে পারবেন।", show_alert=True)
             return
 
@@ -3026,8 +3047,8 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_plans_menu(query.message, uid)
 
     elif data == "start_trial_7":
-        if is_manually_added_user(uid):
-            await query.message.reply_text(format_added_user_plan_notice(uid), parse_mode="Markdown")
+        if is_admin_user(uid) or is_manually_added_user(uid):
+            await query.message.reply_text(format_admin_or_added_plan_notice(uid), parse_mode="Markdown")
             return
         plan_info = get_effective_plan(uid)
         if plan_info.get("trial_used"):
@@ -3056,8 +3077,8 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data in ("choose_plan_pro_15", "choose_plan_pro_30"):
-        if is_manually_added_user(uid):
-            await query.message.reply_text(format_added_user_plan_notice(uid), parse_mode="Markdown")
+        if is_admin_user(uid) or is_manually_added_user(uid):
+            await query.message.reply_text(format_admin_or_added_plan_notice(uid), parse_mode="Markdown")
             return
         plan_key = data.replace("choose_plan_", "", 1)
         plan_title = "15-Day Plan" if plan_key == "pro_15" else "30-Day Unlimited Plan"
@@ -3071,8 +3092,8 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data.startswith("pay_"):
-        if is_manually_added_user(uid):
-            await query.message.reply_text(format_added_user_plan_notice(uid), parse_mode="Markdown")
+        if is_admin_user(uid) or is_manually_added_user(uid):
+            await query.message.reply_text(format_admin_or_added_plan_notice(uid), parse_mode="Markdown")
             return
         parts = data.split("_", 2)
         method_code = parts[1] if len(parts) > 1 else "bkash"
@@ -3129,7 +3150,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data == "menu_commands_help":
-        is_adm = ADMIN_ID != 0 and uid == int(ADMIN_ID)
+        is_adm = is_admin_user(uid)
         await query.message.reply_text(
             format_commands_help_card(user, is_admin=is_adm),
             reply_markup=build_bottom_reply_keyboard(),
@@ -3138,6 +3159,33 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "menu_support":
         await send_support_contact(query.message, user=user)
+
+    elif data.startswith("bsave_"):
+        bulk_id = data.replace("bsave_", "", 1)
+        rec = bulk_records.get(bulk_id)
+        if not rec or rec.get("owner_id") != uid:
+            await query.message.reply_text("এই বাল্ক রেকর্ডটির মেয়াদ শেষ হয়েছে বা আপনার নয়।")
+            return
+        prov = rec.get("provider") or detect_provider_from_line(rec["raw"])
+        allowed, deny_msg = can_save_mail(uid, prov)
+        if not allowed:
+            await query.message.reply_text(deny_msg, reply_markup=build_locked_upgrade_keyboard(uid), parse_mode="Markdown")
+            return
+        awaiting_username[uid] = {
+            "email": rec["email"],
+            "raw": rec["raw"],
+            "codes": rec.get("codes", []),
+            "platform": rec.get("platform", "?"),
+            "provider": prov,
+            "owner_id": uid,
+            "saved": False,
+            "one_time": False,
+        }
+        await query.message.reply_text(
+            f"মেইল `{rec['email']}` সেভ করার জন্য একটি **ইউজারনেম** লিখে পাঠান\n"
+            f"উদাহরণ: `x1` বা `gmail_01` (স্পেস ছাড়া)",
+            parse_mode="Markdown",
+        )
 
     elif data.startswith("bref_"):
         bulk_id = data.replace("bref_", "", 1)
@@ -3272,7 +3320,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     photo_file_id = photo_list[-1].file_id if photo_list else None
 
     if uid in awaiting_payment_proof:
-        if is_manually_added_user(uid):
+        if is_admin_user(uid) or is_manually_added_user(uid):
             awaiting_payment_proof.pop(uid, None)
         elif not photo_file_id and text in REPLY_MENU_BUTTONS:
             awaiting_payment_proof.pop(uid, None)
