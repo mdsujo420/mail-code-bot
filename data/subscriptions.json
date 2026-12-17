@@ -1,3 +1,13 @@
 {
-  "users": {}
+  "users": {
+    "6367261799": {
+      "user_id": 6367261799,
+      "expires_at": 1796841765.22186,
+      "notice_sent": false,
+      "plan": "free",
+      "started_at": 1796236965.22186,
+      "trial_used": true,
+      "expired_at": 1797518250.0840092
+    }
+  }
 }
